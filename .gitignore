@@ -9,6 +9,7 @@ node_modules/
 # Runtime data (bot admin access list, etc.)
 data/
 
-# Logs
+# Logs and local process files
 *.log
+*.pid
 npm-debug.log*
