@@ -75,6 +75,7 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
      /ai <prompt> [private]                  Ask MineBots AI anything
      /mb-ai <question>                       [Admin] AI summary of live SaaS data
      @MineBots <message> / reply to bot      AI auto-chat in any public channel
+     Any message containing "MineBot"       AI auto-chat (keyword trigger, no @ needed)
      Ticket channels (SUPPORT category)      Automatic AI support replies for users
      AI Moderation                           Auto-deletes clear scams/abuse & logs
                                              to #mod-logs; staff are exempt

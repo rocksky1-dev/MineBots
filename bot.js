@@ -74,6 +74,12 @@ const AI_MODERATION_ENABLED = AI_ENABLED && envFlag('AI_MODERATION_ENABLED', tru
 const ENABLE_MESSAGE_CONTENT = envFlag('ENABLE_MESSAGE_CONTENT', true);
 const AI_MEMORY_LIMIT = 16;
 const AI_COOLDOWN_MS = parseInt(process.env.AI_COOLDOWN_MS, 10) || 3000;
+// Any normal user message containing one of these keywords (case-insensitive) triggers AI chat,
+// even without an @mention or reply. Comma-separated. Default: "minebot" (also matches MineBots).
+const AI_KEYWORDS = (process.env.AI_KEYWORDS || 'minebot')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
 const parseIdList = (value) =>
   String(value || '')
     .split(',')
@@ -98,6 +104,7 @@ http
         aiChatEnabled: AI_CHAT_ENABLED,
         aiModerationEnabled: AI_MODERATION_ENABLED,
         messageFeaturesEnabled,
+        aiKeywords: AI_KEYWORDS,
       })
     );
   })
@@ -240,6 +247,12 @@ function isSupportChannel(channel) {
   const name = normalizeName(`${channel.name || ''} ${channel.parent?.name || ''}`);
   const category = normalizeName(getCategoryName(channel));
   return category.includes('support') && name.includes('ticket');
+}
+
+function containsAIKeyword(content) {
+  if (!AI_KEYWORDS.length) return false;
+  const text = normalizeName(content);
+  return AI_KEYWORDS.some((k) => text.includes(k));
 }
 
 function cleanUserPrompt(content, botId, mentions) {
@@ -741,6 +754,7 @@ async function onClientReady() {
     `✦ AI: ${AI_ENABLED ? `ON (${NVIDIA_MODEL} | moderation: ${NVIDIA_MODERATION_MODEL})` : 'OFF — set NVIDIA_API_KEY to enable'}`
   );
   console.log(`✦ Message features (mention chat, AI moderation, ticket support): ${messageFeaturesEnabled ? 'ON' : 'OFF'}`);
+  console.log(`✦ AI trigger keywords: ${AI_KEYWORDS.length ? AI_KEYWORDS.join(', ') : '(none)'}`);
   try {
     const guild = await client.guilds.fetch(GUILD_ID);
     const commands = buildCommands();
@@ -1247,14 +1261,18 @@ async function onMessageCreate(message) {
         member?.permissions?.has(PermissionFlagsBits.Administrator)
     );
 
-    const explicit = mentioned || repliedToBot;
+    const keywordHit = containsAIKeyword(message.content);
+    const keywordOnly = keywordHit && !mentioned && !repliedToBot;
     const supportChannel = isSupportChannel(message.channel);
+    const explicit = mentioned || repliedToBot || keywordHit;
     const autoSupport = supportChannel && !isMod && !explicit;
     if (!explicit && !autoSupport) return;
+    // Keyword-only triggers: ignore staff members and staff-only channels.
+    if (keywordOnly && (isMod || isStaffChannel(message.channel))) return;
     if (autoSupport && message.content.trim().length < 2) return;
 
     const mem = getChannelMemory(message.channelId);
-    if (autoSupport && Date.now() - mem.lastAutoReplyAt < AI_COOLDOWN_MS) return;
+    if ((autoSupport || keywordOnly) && Date.now() - mem.lastAutoReplyAt < AI_COOLDOWN_MS) return;
     if (mem.busy) return;
     mem.busy = true;
 
@@ -1288,7 +1306,8 @@ async function onMessageCreate(message) {
         }
       }
     } catch (err) {
-      console.warn(`[AI chat] ${autoSupport ? 'support' : 'mention'} reply failed:`, err.message);
+      const trigger = autoSupport ? 'support' : keywordOnly ? 'keyword' : 'mention';
+      console.warn(`[AI chat] ${trigger} reply failed:`, err.message);
       if (explicit) {
         await message
           .reply({
@@ -1299,7 +1318,7 @@ async function onMessageCreate(message) {
       }
     } finally {
       mem.busy = false;
-      if (autoSupport) mem.lastAutoReplyAt = Date.now();
+      if (autoSupport || keywordOnly) mem.lastAutoReplyAt = Date.now();
     }
   } catch (err) {
     console.warn('[AI chat] message handler error:', err.message);

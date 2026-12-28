@@ -59,7 +59,12 @@ After deploy, open the Render **Logs** tab and look for:
 All AI calls use the official `openai` SDK pointed at NVIDIA NIM (`https://integrate.api.nvidia.com/v1`) with `NVIDIA_API_KEY`, default model **`nvidia/nemotron-3.5-super-vl-120b-a12b`**. If the key is missing or invalid, normal slash commands still work and AI features fail gracefully.
 
 - **`/ai prompt [private]`** — ask the MineBots AI anything. It knows MineBots plans, pricing, features, dashboard links and buying steps, and replies in the user's language (English/Hindi/Hinglish). Use `private: true` for an ephemeral answer.
-- **Mention / reply auto-chat** — any normal user who `@mentions` the bot or replies to a bot message gets an AI answer. The bot keeps a short per-channel memory (last 16 messages, 30 minutes). It ignores bots and its own messages. Requires Message Content Intent.
+- **Mention / reply / keyword auto-chat** — any normal user gets an AI answer when they:
+  - `@mention` the bot,
+  - reply to a bot message, or
+  - simply type the keyword **`MineBot`** anywhere in their message (e.g. *"MineBot plans kya hai?"*, *"minebots ka price"*). Case-insensitive; default keyword list is `minebot` (so it also matches `MineBots`). Configure more with `AI_KEYWORDS=keyword1,keyword2`.
+  
+  Keyword-triggered replies are disabled for staff members and in staff-only channels, and use a short cooldown (`AI_COOLDOWN_MS`) to avoid spam. The bot keeps a short per-channel memory (last 16 messages, 30 minutes). It ignores bots and its own messages. Requires Message Content Intent.
 - **AI Moderation** — every non-staff message in public channels is classified in the background by `NVIDIA_MODERATION_MODEL`:
   - `delete`: clear scams/phishing/malware/severe abuse → message is deleted, the user gets a short auto-deleting notice, and an embed is posted in the auto-detected `#mod-logs` channel (`AI_MOD_LOG_CHANNEL_ID` can override it).
   - `review`: mild toxicity/suspicious messages → logged to `#mod-logs` for staff, message is not deleted.
@@ -109,10 +114,11 @@ Only the owner can use the agent. It replies with an embed confirmation showing 
 | `AI_ENABLED` | `true` | Master switch (AI also needs `NVIDIA_API_KEY`). |
 | `AI_CHAT_ENABLED` | `true` | Turns `/ai`, mention/reply chat and ticket assistant on/off. |
 | `AI_MODERATION_ENABLED` | `true` | Turns AI moderation on/off. |
-| `ENABLE_MESSAGE_CONTENT` | `true` | Requests Discord Message Content Intent (auto-falls back if not enabled in portal). |
+| `ENABLE_MESSAGE_CONTENT` | `true` | Requests Discord Message Content Intent (auto-falls back if not enabled in portal). Required for @mention, reply, keyword triggers, AI moderation & ticket auto-replies. |
 | `AI_SUPPORT_CHANNEL_IDS` | — | Extra channel/category IDs for ticket auto-support. |
 | `AI_MOD_LOG_CHANNEL_ID` | auto-detect `mod-logs` | Where AI moderation logs are posted. |
-| `AI_COOLDOWN_MS` | `3000` | Minimum gap between automatic ticket replies per channel. |
+| `AI_COOLDOWN_MS` | `3000` | Minimum gap between automatic keyword/ticket replies per channel. |
+| `AI_KEYWORDS` | `minebot` | Comma-separated keywords that trigger AI chat without a mention (case-insensitive). Set empty to disable keyword triggers. |
 
 If the configured model is unavailable (404/model error), the bot retries once with `NVIDIA_MODEL` as a fallback.
 
