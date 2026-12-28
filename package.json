@@ -1,0 +1,16 @@
+{
+  "name": "minebots-discord-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full Discord Admin, Moderation & MineBots SaaS Control Bot (discord.js v14).",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3"
+  }
+}
