@@ -86,6 +86,7 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
      /giveaway start|end|reroll|list         Giveaway management
 
    Public:
+     /status                                 Show live backend + Discord status
      /plans                                  Show MineBots pricing embed
      /ping                                   Check bot & backend latency
 

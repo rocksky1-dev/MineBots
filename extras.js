@@ -32,6 +32,13 @@ const DATA_DIR = path.join(__dirname, 'data');
 const GW_FILE = path.join(DATA_DIR, 'giveaways.json');
 const TICKETS_FILE = path.join(DATA_DIR, 'tickets.json');
 const PANEL_FILE = path.join(DATA_DIR, 'ticket_panel.json');
+const STATUS_FILE = path.join(DATA_DIR, 'status.json');
+const STATUS_CHANNEL_ID = (process.env.STATUS_CHANNEL_ID || '1587051089671360693').trim();
+const STATUS_VOICE_IDS = {
+  members: (process.env.STATUS_MEMBERS_VC_ID || '1587051049552973874').trim(),
+  plans: (process.env.STATUS_PLANS_VC_ID || '1587051052178346145').trim(),
+  node: (process.env.STATUS_NODE_VC_ID || '1587051055164948542').trim(),
+};
 
 const DEFAULT_OPEN_TICKET_CHANNEL = '1587051131299954763';
 const DEFAULT_TICKET_LOG_CHANNEL = '1587051189357514796';
@@ -80,7 +87,7 @@ function stripEveryone(content) {
   return String(content || '').replace(/@(everyone|here)/gi, '@\u200beveryone');
 }
 
-function createExtras({ getClient, guildId, ownerIds = [], aiChat, aiHelpers }) {
+function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, getAiInfo }) {
   const giveaways = readJson(GW_FILE, {});
   const tickets = readJson(TICKETS_FILE, {});
   const timers = new Map();
@@ -191,17 +198,248 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, aiHelpers }) 
     if (!target) return { ok: false, error: 'Open-ticket channel not found.' };
     const payload = ticketPanelPayload();
     const saved = readJson(PANEL_FILE, {});
+    let existing = null;
     if (!forceNew && saved.channelId === target.id && saved.messageId) {
+      existing = await target.messages.fetch(saved.messageId).catch(() => null);
+    }
+    const isPanel = (m) =>
+      m.author?.id === client().user?.id &&
+      ((m.embeds || []).some((e) => /Support Center/i.test(e.title || '') || /MineBots Support/i.test(e.footer?.text || '')) ||
+        (m.components || []).some((r) => (r.components || []).some((b) => b.custom_id === 'mb_ticket_open')));
+    // Adopt an existing panel (even after restarts with ephemeral disk) & remove duplicates.
+    let allPanels = [];
+    try {
+      const recent = await target.messages.fetch({ limit: 50 });
+      allPanels = [...recent.values()].filter(isPanel).sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+    } catch {}
+    if (!existing && allPanels.length) existing = allPanels[0];
+    if (existing && !forceNew) {
       try {
-        const msg = await target.messages.fetch(saved.messageId);
-        await msg.edit(payload);
-        // Remove older duplicate panels below/above if any
-        return { ok: true, message: msg, updated: true, channel: target };
+        await existing.edit(payload);
+        for (const dup of allPanels) if (dup.id !== existing.id) await dup.delete().catch(() => {});
+        writeJson(PANEL_FILE, { channelId: target.id, messageId: existing.id });
+        return { ok: true, message: existing, updated: true, channel: target };
       } catch {}
     }
     const msg = await target.send({ ...payload, allowedMentions: { parse: [] } });
+    for (const dup of allPanels) if (dup.id !== msg.id) await dup.delete().catch(() => {});
     writeJson(PANEL_FILE, { channelId: target.id, messageId: msg.id });
     return { ok: true, message: msg, updated: false, channel: target };
+  }
+
+  // ---------------- live server status ----------------
+  let statusTimer = null;
+  let voiceTimer = null;
+  let lastVoiceUpdate = 0;
+
+  function statusChannel(guild) {
+    return guild.channels.cache.get(STATUS_CHANNEL_ID) || findChannelByName(guild, ['server-status', 'serverstatus']);
+  }
+
+  function statusButtons() {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('mb_status_refresh')
+        .setLabel('Refresh Status')
+        .setEmoji('🔄')
+        .setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setURL('https://minebots-web.vercel.app/plans')
+        .setLabel('View Plans')
+        .setEmoji('💎')
+        .setStyle(ButtonStyle.Link)
+    );
+  }
+
+  function statusPlaceholderEmbed() {
+    return new EmbedBuilder()
+      .setColor(COLORS.brand)
+      .setTitle('⚡  𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀  •  Live Server Status')
+      .setDescription('> **Loading live status…**\n\nPlease wait a moment, the status refreshes automatically.')
+      .setFooter({ text: 'MineBots Live Status • Auto-updates every 60s' })
+      .setTimestamp();
+  }
+
+  async function collectStatus(guild) {
+    let overview = null;
+    try {
+      overview = await getOverview();
+    } catch (err) {
+      console.warn('[status] backend overview failed:', err.message);
+    }
+    const stats = overview?.stats || {};
+    const nodes = Array.isArray(overview?.nodes) ? overview.nodes : [];
+    const nodeOnline = (n) => ['online', 'connected', 'running', 'active'].includes(String(n.status || '').toLowerCase());
+    const onlineNodes = nodes.filter(nodeOnline).length;
+    const nodesOnlineFlag = nodes.length > 0 && onlineNodes === nodes.length;
+
+    let botOnline = stats.onlineBots;
+    let botTotal = stats.totalBots;
+    if (botOnline === undefined) botOnline = nodes.reduce((a, n) => a + (Number(n.online_bots) || 0), 0);
+    if (botTotal === undefined) botTotal = nodes.reduce((a, n) => a + (Number(n.total_bots) || 0), 0);
+
+    const users = Array.isArray(overview?.users) ? overview.users : [];
+    const activePlans =
+      stats.activePlans !== undefined
+        ? Number(stats.activePlans) || 0
+        : users.filter((u) => u.planActive).length;
+
+    const ai = (typeof getAiInfo === 'function' ? getAiInfo() : null) || {};
+    const activeGiveaways = Object.values(giveaways).filter((g) => g && !g.ended).length;
+    const openTickets = Object.values(tickets).filter((t) => t && !t.closed).length;
+    const nodeUptimeSec = Number(stats.uptimeSec || nodes[0]?.uptime_sec || 0);
+
+    return {
+      backendOk: Boolean(overview && overview.ok !== false),
+      supabase: Boolean(overview?.supabaseEnabled),
+      nodesTotal: nodes.length,
+      nodesOnline: onlineNodes,
+      nodeOnline: nodesOnlineFlag,
+      botsOnline: Number(botOnline) || 0,
+      botsTotal: Number(botTotal) || 0,
+      activePlans,
+      activeUsers: Number(stats.totalUsers || (overview?.users || []).length || 0),
+      pendingPayments: Number(stats.pendingPayments || 0),
+      nodeUptimeSec,
+      members: guild.memberCount || 0,
+      boosts: guild.premiumSubscriptionCount || 0,
+      boostTier: guild.premiumTier || 0,
+      ai,
+      activeGiveaways,
+      openTickets,
+      botUptimeSec: Math.floor(process.uptime()),
+      updatedAt: Date.now(),
+    };
+  }
+
+  function formatDuration(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m`;
+  }
+
+  function buildStatusEmbed(data) {
+    const ok = '<a:mb_check:1587050992619491338>';
+    const online = '<a:mb_online:1587051014790324234>';
+    const logo = '<a:mb_logo:1587051010826838159>';
+    const backendLine = data.backendOk
+      ? `${online} **Online** — ${data.nodesOnline}/${data.nodesTotal || 1} node(s) up`
+      : '⚠️ **Unavailable** — backend is not responding';
+    const botsLine = `${data.botsOnline > 0 ? '🟢' : '⚪'} **${data.botsOnline}** online • **${data.botsTotal}** total`;
+    const aiLine = data.ai?.enabled
+      ? `🟢 **Online** • \`${data.ai.model || 'NVIDIA NIM'}\``
+      : data.ai?.configured
+        ? '🟡 Configured (switched off)'
+        : '⚪ Not configured';
+    const embed = new EmbedBuilder()
+      .setColor(data.backendOk ? COLORS.success : COLORS.warn)
+      .setTitle(`${logo}  𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀  •  Live Server Status`)
+      .setDescription(
+        [
+          '> **Everything you need to know — updated in real time ⚡**',
+          '',
+          `${ok} **Service:** MineBots Cloud • **Region:** Global • **Mode:** 24/7`,
+          `${ok} **Last Sync:** <t:${Math.floor(data.updatedAt / 1000)}:R>`,
+        ].join('\n')
+      )
+      .addFields(
+        { name: '🖥️  Backend API', value: backendLine, inline: true },
+        { name: '🤖  Minecraft Bots', value: botsLine, inline: true },
+        { name: '💎  Active Plans', value: `**${data.activePlans}** active plan(s)\n**${data.activeUsers}** registered user(s)`, inline: true },
+        { name: '👥  Discord Members', value: `**${data.members}** member(s)\n**${data.boosts}** boost(s) • Tier **${data.boostTier}**`, inline: true },
+        { name: '🎫  Support Tickets', value: `**${data.openTickets}** open ticket(s)\n**${data.pendingPayments}** pending payment(s)`, inline: true },
+        { name: '🎉  Giveaways', value: `**${data.activeGiveaways}** active giveaway(s)`, inline: true },
+        { name: '🧠  AI Assistant', value: aiLine, inline: true },
+        { name: '⏱️  Node Uptime', value: `**${formatDuration(data.nodeUptimeSec)}**`, inline: true },
+        { name: '⚡  Bot Uptime', value: `**${formatDuration(data.botUptimeSec)}**`, inline: true }
+      )
+      .setFooter({ text: 'MineBots Live Status • Auto-updates every 60s' })
+      .setTimestamp(data.updatedAt);
+    return embed;
+  }
+
+  async function ensureStatusMessage(guild) {
+    const ch = statusChannel(guild);
+    if (!ch) return null;
+    const isStatus = (m) =>
+      m.author?.id === client().user?.id &&
+      ((m.embeds || []).some((e) => /Live Server Status/i.test(e.title || '') || /MineBots Live Status/i.test(e.footer?.text || '')) ||
+        (m.components || []).some((r) => (r.components || []).some((b) => b.custom_id === 'mb_status_refresh')));
+    const saved = readJson(STATUS_FILE, {});
+    let msg = null;
+    if (saved.channelId === ch.id && saved.messageId) {
+      msg = await ch.messages.fetch(saved.messageId).catch(() => null);
+      if (msg && !isStatus(msg)) msg = null;
+    }
+    let found = [];
+    try {
+      const recent = await ch.messages.fetch({ limit: 50 });
+      found = [...recent.values()].filter(isStatus).sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+    } catch {}
+    if (!msg && found.length) msg = found[0];
+    if (!msg) {
+      msg = await ch.send({
+        embeds: [statusPlaceholderEmbed()],
+        components: [statusButtons()],
+        allowedMentions: { parse: [] },
+      });
+      found = [];
+    } else {
+      // Keep only one live status message, keep components fresh.
+      await msg.edit({ components: [statusButtons()] }).catch(() => {});
+    }
+    for (const dup of found) if (dup.id !== msg.id) await dup.delete().catch(() => {});
+    writeJson(STATUS_FILE, { channelId: ch.id, messageId: msg.id });
+    return msg;
+  }
+
+  async function updateStatusVoiceChannels(guild, data) {
+    const now = Date.now();
+    if (now - lastVoiceUpdate < 6 * 60 * 1000) return;
+    lastVoiceUpdate = now;
+    const wanted = [
+      [STATUS_VOICE_IDS.members, `╭・𝙼𝚎𝚖𝚋𝚎𝚛𝚜・${data.members}`],
+      [STATUS_VOICE_IDS.plans, `├・𝙿𝚕𝚊𝚗𝚜・${data.activePlans}-Active`],
+      [STATUS_VOICE_IDS.node, `╰・𝙽𝚘𝚍𝚎-𝟷・${data.nodeOnline ? 'Online' : 'Offline'}`],
+    ];
+    for (const [id, name] of wanted) {
+      const ch = guild.channels.cache.get(id);
+      if (!ch || ch.name === name) continue;
+      if (name.length > 100) continue;
+      await ch.setName(name, 'Live MineBots status update').catch((err) => console.warn('[status] VC rename skipped:', err.message));
+    }
+  }
+
+  async function refreshStatus(guild) {
+    const g = guild || (client().guilds.cache.get(guildId) || (await client().guilds.fetch(guildId)));
+    const msg = await ensureStatusMessage(g);
+    if (!msg) return null;
+    const data = await collectStatus(g);
+    await msg.edit({ embeds: [buildStatusEmbed(data)], components: [statusButtons()] }).catch((err) => console.warn('[status] edit failed:', err.message));
+    await updateStatusVoiceChannels(g, data);
+    return data;
+  }
+
+  async function getStatusEmbed(guild) {
+    const g = guild || (client().guilds.cache.get(guildId) || (await client().guilds.fetch(guildId)));
+    return buildStatusEmbed(await collectStatus(g));
+  }
+
+  function startStatusLoop() {
+    if (!statusTimer) {
+      statusTimer = setInterval(() => {
+        refreshStatus().catch((err) => console.warn('[status] refresh failed:', err.message));
+      }, 60 * 1000);
+    }
+    if (!voiceTimer) {
+      voiceTimer = setInterval(() => {
+        refreshStatus().catch((err) => console.warn('[status] voice refresh failed:', err.message));
+      }, 6 * 60 * 1000);
+    }
   }
 
   function findOpenTicketForUser(guild, userId) {
@@ -825,6 +1063,17 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, aiHelpers }) 
   async function handleButton(interaction) {
     const id = interaction.customId || '';
     try {
+      if (id === 'mb_status_refresh') {
+        await interaction.deferReply({ ephemeral: true });
+        try {
+          await refreshStatus(interaction.guild);
+          await interaction.editReply({ content: '✅ Live server status refreshed.' });
+        } catch (err) {
+          await interaction.editReply({ content: `⚠️ Could not refresh status: ${err.message}` });
+        }
+        return true;
+      }
+
       if (id === 'mb_ticket_open') {
         if (!interaction.inGuild()) return true;
         const existing = findOpenTicketForUser(interaction.guild, interaction.user.id);
@@ -1091,6 +1340,8 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, aiHelpers }) 
       await guild.channels.fetch().catch(() => {});
       await guild.roles.fetch().catch(() => {});
       await resumeGiveaways();
+      await refreshStatus(guild).catch((err) => console.warn('[status] initial refresh failed:', err.message));
+      startStatusLoop();
     } catch (err) {
       console.warn('[extras] onReady error:', err.message);
     }
@@ -1107,6 +1358,8 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, aiHelpers }) 
     endGiveaway,
     isStaffMember,
     isOwnerMember,
+    refreshStatus,
+    getStatusEmbed,
   };
 }
 

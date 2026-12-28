@@ -523,6 +523,7 @@ function buildCommands() {
     // Public
     new SlashCommandBuilder().setName('ping').setDescription('Check Discord bot & MineBots backend latency'),
     new SlashCommandBuilder().setName('plans').setDescription('View MineBots plans, pricing & dashboard links'),
+    new SlashCommandBuilder().setName('status').setDescription('Show live MineBots backend & Discord server status'),
 
     new SlashCommandBuilder()
       .setName('ai')
@@ -739,6 +740,15 @@ const extras = createExtras({
   guildId: GUILD_ID,
   ownerIds: OWNER_IDS,
   aiChat,
+  getOverview: () => apiRequest('/api/admin/overview'),
+  getAiInfo: () => ({
+    configured: Boolean(NVIDIA_API_KEY),
+    enabled: AI_ENABLED,
+    chat: AI_CHAT_ENABLED,
+    moderation: AI_MODERATION_ENABLED,
+    model: NVIDIA_MODEL,
+    keywords: AI_KEYWORDS,
+  }),
 });
 
 let client;
@@ -827,6 +837,16 @@ async function onInteractionCreate(interaction) {
             ),
         ],
       });
+    }
+
+    if (commandName === 'status') {
+      await interaction.deferReply({ ephemeral: true });
+      try {
+        const embed = await extras.getStatusEmbed(interaction.guild);
+        return interaction.editReply({ embeds: [embed] });
+      } catch (err) {
+        return interaction.editReply({ content: `⚠️ Could not load live status: ${err.message}` });
+      }
     }
 
     if (commandName === 'ai') {

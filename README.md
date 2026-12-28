@@ -51,7 +51,7 @@ After deploy, open the Render **Logs** tab and look for:
 ✦ MineBots Discord Admin Bot online as 𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀#9808
 ✦ AI: ON (nvidia/nemotron-3.5-super-vl-120b-a12b | moderation: meta/llama-3.1-8b-instruct)
 ✦ Message features (mention chat, AI moderation, ticket support): ON
-✦ Registered 26 slash commands on 𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀
+✦ Registered 27 slash commands on 𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀
 ```
 
 ## AI features (NVIDIA NIM)
@@ -101,6 +101,14 @@ Only the owner can use the agent. It replies with an embed confirmation showing 
 - When the timer ends the bot edits the message, disables the button, and announces winner(s).
 - `/giveaway end id:<id>` — end early • `/giveaway reroll id:<id>` — new winner • `/giveaway list` — active/recent giveaways.
 
+### Live Server Status
+
+- On startup the bot posts/updates a live status embed in `#server-status` (auto-detects an existing status message, so restarts never create duplicates) and refreshes it **every 60 seconds**.
+- It shows: backend API health, node(s) online, Minecraft bots online/total, active plans, registered users, Discord members & boosts, open tickets, pending payments, active giveaways, AI status, node uptime and bot uptime.
+- The `🔄 Refresh Status` button on the embed refreshes it instantly; `/status` shows the same live status to any user.
+- The locked voice channels in the STATUS category are renamed every 6 minutes: `Members・N`, `Plans・N-Active`, `Node-1・Online/Offline`.
+- Env overrides: `STATUS_CHANNEL_ID`, `STATUS_MEMBERS_VC_ID`, `STATUS_PLANS_VC_ID`, `STATUS_NODE_VC_ID`.
+
 ### AI environment variables
 
 | Variable | Default | Purpose |
@@ -126,9 +134,9 @@ If the configured model is unavailable (404/model error), the bot retries once w
 
 Render free web services sleep after about 15 minutes without HTTP traffic, which takes the Discord bot offline. To keep it awake, ping the service URL (`https://<your-service>.onrender.com/`) every 5–10 minutes with a free uptime monitor such as UptimeRobot or a cron-job.org job. For guaranteed 24/7 uptime without pings, switch the service plan to Starter (or higher).
 
-## Slash commands (26)
+## Slash commands (27)
 
-**Public:** `/ping`, `/plans`, `/ai`
+**Public:** `/ping`, `/plans`, `/status`, `/ai`
 
 **Tickets:** `/ticket-panel` (admin), `/close`
 
