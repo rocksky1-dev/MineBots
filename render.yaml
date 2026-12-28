@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: minebots-discord-bot
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: 22.11.0
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: GUILD_ID
+        value: "1478234346229075978"
+      - key: MINEBOTS_API_URL
+        value: https://minebots.onrender.com
+      - key: MINEBOTS_ADMIN_EMAIL
+        value: npccraft666@gmail.com
+      - key: MINEBOTS_ADMIN_PASSWORD
+        sync: false
+      - key: OWNER_IDS
+        value: "1306545074880118866"

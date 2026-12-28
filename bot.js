@@ -315,7 +315,7 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
-client.once('ready', async () => {
+client.once('clientReady', async () => {
   console.log(`\n✦ MineBots Discord Admin Bot online as ${client.user.tag}`);
   try {
     const guild = await client.guilds.fetch(GUILD_ID);
