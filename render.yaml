@@ -22,3 +22,19 @@ services:
         sync: false
       - key: OWNER_IDS
         value: "1306545074880118866"
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: NVIDIA_API_URL
+        value: https://integrate.api.nvidia.com/v1
+      - key: NVIDIA_MODEL
+        value: nvidia/nemotron-3.5-super-vl-120b-a12b
+      - key: NVIDIA_MODERATION_MODEL
+        value: meta/llama-3.1-8b-instruct
+      - key: ENABLE_MESSAGE_CONTENT
+        value: "true"
+      - key: AI_ENABLED
+        value: "true"
+      - key: AI_CHAT_ENABLED
+        value: "true"
+      - key: AI_MODERATION_ENABLED
+        value: "true"

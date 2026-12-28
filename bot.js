@@ -12,6 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 
 // Load local .env file if present (no extra dependency needed)
 const envPath = path.join(__dirname, '.env');
@@ -28,15 +29,6 @@ if (fs.existsSync(envPath)) {
   }
 }
 
-// Render Free Web Service /health keep-alive server
-const PORT = parseInt(process.env.PORT, 10) || 3000;
-http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, service: 'minebots-discord-bot', uptimeSec: Math.floor(process.uptime()) }));
-}).listen(PORT, () => {
-  console.log(`✦ Health server listening on port ${PORT}`);
-});
-
 const {
   Client,
   GatewayIntentBits,
@@ -45,6 +37,14 @@ const {
   EmbedBuilder,
   ChannelType,
 } = require('discord.js');
+const {
+  chatCompletion,
+  buildChatMessages,
+  buildAdminMessages,
+  classifyMessage,
+  splitMessage,
+} = require('./ai.js');
+const { createExtras } = require('./extras.js');
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID || '1478234346229075978';
@@ -56,6 +56,54 @@ const OWNER_IDS = (process.env.OWNER_IDS || '')
   .map((s) => s.trim())
   .filter(Boolean);
 const OWNER_USERNAMES = ['rocksky1'];
+
+// --- AI (NVIDIA NIM) config ---
+const PORT = parseInt(process.env.PORT, 10) || 3000;
+const NVIDIA_API_KEY = (process.env.NVIDIA_API_KEY || '').trim();
+const NVIDIA_API_URL = process.env.NVIDIA_API_URL || 'https://integrate.api.nvidia.com/v1';
+const NVIDIA_MODEL = process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+const NVIDIA_MODERATION_MODEL = process.env.NVIDIA_MODERATION_MODEL || 'meta/llama-3.1-8b-instruct';
+const envFlag = (name, defaultValue = true) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return defaultValue;
+  return !['false', '0', 'off', 'no'].includes(String(raw).trim().toLowerCase());
+};
+const AI_ENABLED = Boolean(NVIDIA_API_KEY) && envFlag('AI_ENABLED', true);
+const AI_CHAT_ENABLED = AI_ENABLED && envFlag('AI_CHAT_ENABLED', true);
+const AI_MODERATION_ENABLED = AI_ENABLED && envFlag('AI_MODERATION_ENABLED', true);
+const ENABLE_MESSAGE_CONTENT = envFlag('ENABLE_MESSAGE_CONTENT', true);
+const AI_MEMORY_LIMIT = 16;
+const AI_COOLDOWN_MS = parseInt(process.env.AI_COOLDOWN_MS, 10) || 3000;
+const parseIdList = (value) =>
+  String(value || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => /^\d+$/.test(s));
+const AI_SUPPORT_CHANNEL_IDS = new Set(parseIdList(process.env.AI_SUPPORT_CHANNEL_IDS));
+const AI_MOD_LOG_CHANNEL_ID = (process.env.AI_MOD_LOG_CHANNEL_ID || '').trim();
+
+let messageFeaturesEnabled = false;
+
+// Render Free Web Service /health keep-alive server
+http
+  .createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        service: 'minebots-discord-bot',
+        uptimeSec: Math.floor(process.uptime()),
+        aiConfigured: Boolean(NVIDIA_API_KEY),
+        aiEnabled: AI_ENABLED,
+        aiChatEnabled: AI_CHAT_ENABLED,
+        aiModerationEnabled: AI_MODERATION_ENABLED,
+        messageFeaturesEnabled,
+      })
+    );
+  })
+  .listen(PORT, () => {
+    console.log(`✦ Health server listening on port ${PORT}`);
+  });
 
 // Persistent Bot Access List (who can run /mb-* SaaS admin commands)
 const ADMINS_FILE = path.join(__dirname, 'data', 'bot_admins.json');
@@ -155,11 +203,362 @@ function formatExpiry(ms) {
   return `${d}d ${h}h left`;
 }
 
+// ---------- AI & message helpers ----------
+function normalizeName(value) {
+  try {
+    return String(value || '').normalize('NFKC').toLowerCase().trim();
+  } catch {
+    return String(value || '').toLowerCase().trim();
+  }
+}
+
+function getCategoryName(channel) {
+  const parent = channel?.parent;
+  if (!parent) return '';
+  if (parent.type === ChannelType.GuildCategory) return parent.name || '';
+  return parent.parent?.name || '';
+}
+
+function isStaffChannel(channel) {
+  if (!channel) return true;
+  const name = normalizeName(`${channel.name || ''} ${channel.parent?.name || ''}`);
+  const category = normalizeName(getCategoryName(channel));
+  if (category.includes('staff')) return true;
+  if (name.includes('staff')) return true;
+  if (/(mod|ticket|payment)[-_ ]?logs?\b/.test(name)) return true;
+  if (name === 'open-ticket') return false;
+  if (name.includes('bot-setup-guide')) return true;
+  return false;
+}
+
+function isSupportChannel(channel) {
+  if (!channel) return false;
+  if (AI_SUPPORT_CHANNEL_IDS.has(channel.id)) return true;
+  if (channel.parentId && AI_SUPPORT_CHANNEL_IDS.has(channel.parentId)) return true;
+  if (channel.parent?.parentId && AI_SUPPORT_CHANNEL_IDS.has(channel.parent.parentId)) return true;
+  if (isStaffChannel(channel)) return false;
+  const name = normalizeName(`${channel.name || ''} ${channel.parent?.name || ''}`);
+  const category = normalizeName(getCategoryName(channel));
+  return category.includes('support') && name.includes('ticket');
+}
+
+function cleanUserPrompt(content, botId, mentions) {
+  let prompt = String(content || '');
+  prompt = prompt.replace(new RegExp(`<@!?${botId}>`, 'g'), ' ');
+  if (mentions && mentions.users) {
+    for (const [id, user] of mentions.users) {
+      if (id === botId) continue;
+      prompt = prompt.replace(new RegExp(`<@!?${id}>`, 'g'), `@${user.username}`);
+    }
+  }
+  return prompt
+    .replace(/<@&\d+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const channelMemory = new Map(); // channelId -> { messages, lastAutoReplyAt, busy }
+function getChannelMemory(channelId) {
+  let mem = channelMemory.get(channelId);
+  if (!mem) {
+    mem = { messages: [], lastAutoReplyAt: 0, busy: false };
+    channelMemory.set(channelId, mem);
+  }
+  return mem;
+}
+function remember(mem, role, content) {
+  mem.messages.push({ role, content: String(content || '').slice(0, 2000), at: Date.now() });
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  while (mem.messages.length && (mem.messages.length > AI_MEMORY_LIMIT || mem.messages[0].at < cutoff)) {
+    mem.messages.shift();
+  }
+}
+function historyFor(mem) {
+  return mem.messages.map(({ role, content }) => ({ role, content }));
+}
+
+async function aiChat({
+  messages,
+  model = NVIDIA_MODEL,
+  fallbackModel = NVIDIA_MODEL,
+  temperature = 0.6,
+  topP = 0.9,
+  maxTokens = 1200,
+  timeoutMs = 40000,
+}) {
+  return chatCompletion({
+    apiKey: NVIDIA_API_KEY,
+    baseUrl: NVIDIA_API_URL,
+    model,
+    fallbackModel,
+    messages,
+    temperature,
+    topP,
+    maxTokens,
+    timeoutMs,
+  });
+}
+
+function buildAdminSnapshot(overview, couponsData) {
+  const stats = overview.stats || {};
+  const nodes = (overview.nodes || []).map((n) => ({
+    id: n.id,
+    status: n.status,
+    onlineBots: n.online_bots,
+    totalBots: n.total_bots,
+    uptimeSec: n.uptimeSec,
+    memMb: n.memMb,
+  }));
+  const payments = overview.payments || [];
+  const pendingPayments = payments
+    .filter((p) => p.status === 'pending')
+    .slice(0, 25)
+    .map((p) => ({
+      id: p.id,
+      userEmail: p.userEmail,
+      planName: p.planName,
+      amountInr: p.amountInr,
+      utr: p.utr,
+      createdAt: p.createdAt,
+    }));
+  const users = (overview.users || []).slice(0, 40).map((u) => ({
+    email: u.email,
+    planId: u.planId || 'none',
+    maxBots: u.maxBots || 0,
+    planExpiresAt: u.planExpiresAt || null,
+    expiry: u.planId === 'permanent' ? 'lifetime' : u.planId ? formatExpiry(u.planExpiresAt) : 'none',
+  }));
+  const coupons = (couponsData.coupons || overview.coupons || []).slice(0, 30).map((c) => ({
+    code: c.code,
+    discountPercent: c.discountPercent,
+    usedCount: c.usedCount || 0,
+    maxUses: c.maxUses || 0,
+  }));
+  return JSON.stringify(
+    {
+      supabaseEnabled: overview.supabaseEnabled ?? overview.supabaseConnected ?? false,
+      stats,
+      nodes,
+      pendingPayments,
+      totalPayments: payments.length,
+      usersTotal: (overview.users || []).length,
+      usersSample: users,
+      coupons,
+    },
+    null,
+    1
+  );
+}
+
+const MODERATION_SKIP = new Set([
+  'hi', 'hello', 'hey', 'hii', 'hlo', 'ok', 'okay', 'okey', 'thanks', 'thank', 'thx', 'ty',
+  'yes', 'no', 'yeah', 'yep', 'nope', 'lol', 'lmao', 'hmm', 'gg', 'gm', 'gn',
+  'good morning', 'good night', 'good evening', 'good afternoon',
+]);
+const moderationCache = new Map();
+const moderationQueue = [];
+let moderationActive = 0;
+const MODERATION_CONCURRENCY = 2;
+
+function findModLogChannel(guild) {
+  if (AI_MOD_LOG_CHANNEL_ID) {
+    const byId = guild.channels.cache.get(AI_MOD_LOG_CHANNEL_ID);
+    if (byId) return byId;
+  }
+  return (
+    guild.channels.cache.find((c) => {
+      if (!c.isTextBased || !c.isTextBased()) return false;
+      const n = normalizeName(c.name);
+      return n.includes('mod-log') || n.includes('modlog') || n === 'mod-logs';
+    }) || null
+  );
+}
+
+async function logModeration(guild, payload) {
+  try {
+    const logChannel = findModLogChannel(guild);
+    if (!logChannel) {
+      console.warn(`[AI moderation] ${payload.action} (${payload.severity}): ${payload.reason}`);
+      return;
+    }
+    const embed = new EmbedBuilder()
+      .setColor(payload.action === 'delete' ? 0xef4444 : 0xf59e0b)
+      .setTitle(payload.action === 'delete' ? '🛡️ AI Moderation — Message Deleted' : '⚠️ AI Moderation — Needs Review')
+      .addFields(
+        { name: 'User', value: `<@${payload.userId}> (\`${payload.userTag}\`)`, inline: true },
+        { name: 'Channel', value: `<#${payload.channelId}>`, inline: true },
+        { name: 'Severity', value: `\`${payload.severity}\``, inline: true },
+        { name: 'Reason', value: (payload.reason || 'No reason').slice(0, 1000), inline: false },
+        {
+          name: 'Message',
+          value: `\`\`\`\n${String(payload.content || '(empty)').slice(0, 1000).replace(/```/g, "'''")}\n\`\`\``,
+          inline: false,
+        }
+      )
+      .setFooter({ text: 'MineBots AI Moderation • NVIDIA' })
+      .setTimestamp();
+    await logChannel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.warn('[AI moderation] Could not write mod log:', err.message);
+  }
+}
+
+async function moderateMessage(message) {
+  const content = String(message.content || '').trim();
+  if (content.length < 3 || MODERATION_SKIP.has(content.toLowerCase())) return;
+
+  const cacheKey = crypto.createHash('sha256').update(content.toLowerCase()).digest('hex');
+  const cached = moderationCache.get(cacheKey);
+  let verdict;
+  if (cached && Date.now() - cached.at < 15 * 60 * 1000) {
+    verdict = cached.verdict;
+  } else {
+    try {
+      verdict = await classifyMessage({
+        apiKey: NVIDIA_API_KEY,
+        baseUrl: NVIDIA_API_URL,
+        model: NVIDIA_MODERATION_MODEL,
+        fallbackModel: NVIDIA_MODEL,
+        content,
+        timeoutMs: 15000,
+      });
+    } catch (err) {
+      console.warn('[AI moderation] classify failed:', err.message);
+      return;
+    }
+    moderationCache.set(cacheKey, { verdict, at: Date.now() });
+    if (moderationCache.size > 1000) {
+      const oldest = moderationCache.keys().next().value;
+      moderationCache.delete(oldest);
+    }
+  }
+
+  if (!verdict || verdict.action === 'none') return;
+  const payload = {
+    action: verdict.action,
+    severity: verdict.severity,
+    reason: verdict.reason,
+    userId: message.author.id,
+    userTag: message.author.tag || message.author.username,
+    channelId: message.channelId,
+    content,
+  };
+
+  if (verdict.action === 'delete') {
+    if (message.deletable) {
+      await message.delete().catch((err) => console.warn('[AI moderation] delete failed:', err.message));
+    }
+    await logModeration(message.guild, payload);
+    if (message.channel?.isTextBased?.()) {
+      const notice = await message.channel
+        .send({
+          content: `⚠️ <@${message.author.id}>, your message was removed by **AI Moderation** (${verdict.reason || 'community rules'}).`,
+          allowedMentions: { parse: [] },
+        })
+        .catch(() => null);
+      if (notice) {
+        const t = setTimeout(() => notice.delete().catch(() => {}), 7000);
+        if (t.unref) t.unref();
+      }
+    }
+    return;
+  }
+
+  if (verdict.action === 'review') {
+    await logModeration(message.guild, payload);
+  }
+}
+
+function drainModerationQueue() {
+  while (moderationActive < MODERATION_CONCURRENCY && moderationQueue.length) {
+    const job = moderationQueue.shift();
+    moderationActive += 1;
+    moderateMessage(job.message)
+      .catch((err) => console.warn('[AI moderation] error:', err.message))
+      .finally(() => {
+        moderationActive -= 1;
+        drainModerationQueue();
+      });
+  }
+}
+
+function queueModeration(message, member) {
+  if (!AI_MODERATION_ENABLED || !messageFeaturesEnabled) return;
+  if (!message.guild || message.guild.id !== GUILD_ID) return;
+  if (message.author.bot || message.system) return;
+  if (!message.content || message.content.trim().length < 3) return;
+  if (isStaffChannel(message.channel)) return;
+  // Staff / moderators are exempt from AI moderation.
+  if (member) {
+    const perms = message.channel.permissionsFor ? message.channel.permissionsFor(member) : null;
+    if (
+      perms?.has(PermissionFlagsBits.ManageMessages) ||
+      perms?.has(PermissionFlagsBits.ModerateMembers) ||
+      perms?.has(PermissionFlagsBits.Administrator) ||
+      member.permissions?.has(PermissionFlagsBits.Administrator)
+    ) {
+      return;
+    }
+  }
+  moderationQueue.push({ message });
+  if (moderationQueue.length > 100) moderationQueue.shift();
+  drainModerationQueue();
+}
+
 function buildCommands() {
   return [
     // Public
     new SlashCommandBuilder().setName('ping').setDescription('Check Discord bot & MineBots backend latency'),
     new SlashCommandBuilder().setName('plans').setDescription('View MineBots plans, pricing & dashboard links'),
+
+    new SlashCommandBuilder()
+      .setName('ai')
+      .setDescription('Ask MineBots AI anything (powered by NVIDIA)')
+      .addStringOption((o) =>
+        o.setName('prompt').setDescription('Your question or prompt').setRequired(true).setMaxLength(1500)
+      )
+      .addBooleanOption((o) => o.setName('private').setDescription('Only show the answer to you')),
+
+    new SlashCommandBuilder()
+      .setName('ticket-panel')
+      .setDescription('[Admin] Post or refresh the Support ticket panel with button'),
+
+    new SlashCommandBuilder()
+      .setName('close')
+      .setDescription('Close this support ticket channel')
+      .addStringOption((o) => o.setName('reason').setDescription('Reason for closing').setMaxLength(300)),
+
+    new SlashCommandBuilder()
+      .setName('giveaway')
+      .setDescription('[Admin] Start, end, reroll or list giveaways')
+      .addSubcommand((sc) =>
+        sc
+          .setName('start')
+          .setDescription('Start a new giveaway with an entry button')
+          .addStringOption((o) => o.setName('prize').setDescription('Prize to win').setRequired(true).setMaxLength(200))
+          .addIntegerOption((o) =>
+            o.setName('duration').setDescription('Duration in minutes').setRequired(true).setMinValue(1).setMaxValue(10080)
+          )
+          .addIntegerOption((o) =>
+            o.setName('winners').setDescription('Number of winners (default 1)').setMinValue(1).setMaxValue(20)
+          )
+          .addChannelOption((o) =>
+            o.setName('channel').setDescription('Channel to post in (default current)').addChannelTypes(ChannelType.GuildText)
+          )
+      )
+      .addSubcommand((sc) =>
+        sc
+          .setName('end')
+          .setDescription('End a giveaway now and pick winners')
+          .addStringOption((o) => o.setName('id').setDescription('Giveaway ID').setRequired(true))
+      )
+      .addSubcommand((sc) =>
+        sc
+          .setName('reroll')
+          .setDescription('Pick a new winner for an ended giveaway')
+          .addStringOption((o) => o.setName('id').setDescription('Giveaway ID').setRequired(true))
+      )
+      .addSubcommand((sc) => sc.setName('list').setDescription('List active and recent giveaways')),
 
     // Owner-Only Access Manager
     new SlashCommandBuilder()
@@ -182,6 +581,17 @@ function buildCommands() {
     new SlashCommandBuilder()
       .setName('mb-status')
       .setDescription('[Admin] Live MineBots node, bot & SaaS overview'),
+
+    new SlashCommandBuilder()
+      .setName('mb-ai')
+      .setDescription('[Admin] Ask AI about live MineBots SaaS data')
+      .addStringOption((o) =>
+        o
+          .setName('question')
+          .setDescription('e.g. pending payments summary, user plan insights, coupon usage')
+          .setRequired(true)
+          .setMaxLength(500)
+      ),
 
     new SlashCommandBuilder()
       .setName('mb-payments')
@@ -311,22 +721,52 @@ function buildCommands() {
   ].map((c) => c.toJSON());
 }
 
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
+const extras = createExtras({
+  getClient: () => client,
+  guildId: GUILD_ID,
+  ownerIds: OWNER_IDS,
+  aiChat,
 });
 
-client.once('clientReady', async () => {
+let client;
+
+const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages];
+const MESSAGE_INTENTS = ENABLE_MESSAGE_CONTENT
+  ? [...BASE_INTENTS, GatewayIntentBits.MessageContent]
+  : BASE_INTENTS;
+
+async function onClientReady() {
   console.log(`\n✦ MineBots Discord Admin Bot online as ${client.user.tag}`);
+  console.log(
+    `✦ AI: ${AI_ENABLED ? `ON (${NVIDIA_MODEL} | moderation: ${NVIDIA_MODERATION_MODEL})` : 'OFF — set NVIDIA_API_KEY to enable'}`
+  );
+  console.log(`✦ Message features (mention chat, AI moderation, ticket support): ${messageFeaturesEnabled ? 'ON' : 'OFF'}`);
   try {
     const guild = await client.guilds.fetch(GUILD_ID);
-    await guild.commands.set(buildCommands());
-    console.log(`✦ Registered ${buildCommands().length} slash commands on ${guild.name}`);
+    const commands = buildCommands();
+    await guild.commands.set(commands);
+    console.log(`✦ Registered ${commands.length} slash commands on ${guild.name}`);
   } catch (err) {
     console.error('Failed to register slash commands:', err.message);
   }
-});
+  try {
+    const r = await extras.postTicketPanel(await client.guilds.fetch(GUILD_ID), null, false);
+    if (r.ok) console.log(`✦ Ticket panel ${r.updated ? 'refreshed' : 'posted'} in #${r.channel.name}`);
+  } catch (err) {
+    console.warn('Ticket panel setup skipped:', err.message);
+  }
+  await extras.onReady();
+}
 
-client.on('interactionCreate', async (interaction) => {
+async function onInteractionCreate(interaction) {
+  if (interaction.isButton()) {
+    await extras.handleButton(interaction).catch((err) => console.error('[button]', err.message));
+    return;
+  }
+  if (interaction.isModalSubmit()) {
+    await extras.handleModal(interaction).catch((err) => console.error('[modal]', err.message));
+    return;
+  }
   if (!interaction.isChatInputCommand()) return;
   const { commandName } = interaction;
 
@@ -373,6 +813,54 @@ client.on('interactionCreate', async (interaction) => {
             ),
         ],
       });
+    }
+
+    if (commandName === 'ai') {
+      const prompt = interaction.options.getString('prompt', true).trim();
+      const isPrivate = Boolean(interaction.options.getBoolean('private'));
+      if (!AI_CHAT_ENABLED) {
+        return interaction.reply({
+          content: '🤖 AI abhi configure nahi hai. Host ke Environment vars me `NVIDIA_API_KEY` add karo, phir try karo.',
+          ephemeral: true,
+        });
+      }
+      await interaction.deferReply({ ephemeral: isPrivate });
+      try {
+        const answer = await aiChat({
+          messages: buildChatMessages({
+            history: [],
+            userName: interaction.user.username,
+            content: prompt,
+            supportMode: false,
+          }),
+          maxTokens: 900,
+          timeoutMs: 40000,
+        });
+        const chunks = splitMessage(answer, 3900);
+        await interaction.editReply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0x8b5cf6)
+              .setAuthor({ name: 'MineBots AI', iconURL: client.user.displayAvatarURL() })
+              .setDescription(chunks[0] || 'No answer.')
+              .setFooter({ text: 'Powered by NVIDIA • MineBots AI' }),
+          ],
+        });
+        for (const chunk of chunks.slice(1, 3)) {
+          await interaction.followUp({ content: chunk, ephemeral: isPrivate });
+        }
+      } catch (err) {
+        console.error('[AI] /ai error:', err.message);
+        await interaction.editReply({
+          content: '⚠️ AI abhi unavailable hai. Thodi der baad try karo ya ticket open karo.',
+        });
+      }
+      return;
+    }
+
+    if (commandName === 'ticket-panel' || commandName === 'close' || commandName === 'giveaway') {
+      await extras.handleSlash(interaction, { isAdmin: isSaaSAdmin(interaction) });
+      return;
     }
 
     // --- MODERATION COMMANDS ---
@@ -482,6 +970,44 @@ client.on('interactionCreate', async (interaction) => {
     // --- SAAS ADMIN GATE ---
     if (!isSaaSAdmin(interaction)) {
       return interaction.reply({ content: '⛔ Admin / Owner permission required.', ephemeral: true });
+    }
+
+    if (commandName === 'mb-ai') {
+      await interaction.deferReply({ ephemeral: true });
+      if (!AI_CHAT_ENABLED) {
+        return interaction.editReply({
+          content: '🤖 AI configure nahi hai. Environment vars me `NVIDIA_API_KEY` add karo.',
+        });
+      }
+      const question = interaction.options.getString('question', true).trim();
+      try {
+        const [overview, couponsData] = await Promise.all([
+          apiRequest('/api/admin/overview'),
+          apiRequest('/api/admin/coupons').catch(() => ({ coupons: [] })),
+        ]);
+        const snapshot = buildAdminSnapshot(overview, couponsData);
+        const answer = await aiChat({
+          messages: buildAdminMessages(question, snapshot),
+          temperature: 0.25,
+          maxTokens: 1000,
+          timeoutMs: 40000,
+        });
+        return interaction.editReply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0x8b5cf6)
+              .setTitle('🤖 MineBots SaaS AI')
+              .setDescription(answer.slice(0, 4000))
+              .setFooter({ text: 'Read-only AI summary • Powered by NVIDIA' })
+              .setTimestamp(),
+          ],
+        });
+      } catch (err) {
+        console.error('[AI] /mb-ai error:', err.message);
+        return interaction.editReply({
+          content: '⚠️ AI summary generate nahi ho paayi. Thodi der baad try karo.',
+        });
+      }
     }
 
     if (commandName === 'mb-status') {
@@ -677,9 +1203,149 @@ client.on('interactionCreate', async (interaction) => {
     }
     return interaction.reply({ content: msg, ephemeral: true }).catch(() => {});
   }
-});
+}
 
-client.login(DISCORD_TOKEN).catch((err) => {
-  console.error('Discord login failed:', err.message);
-  process.exit(1);
-});
+async function onMessageCreate(message) {
+  try {
+    if (!AI_ENABLED || !messageFeaturesEnabled) return;
+    if (!message.guild || message.guild.id !== GUILD_ID) return;
+    if (message.author?.bot || message.system) return;
+    if (!message.content || !message.content.trim()) return;
+    const textChannelTypes = [ChannelType.GuildText, ChannelType.PublicThread, ChannelType.PrivateThread];
+    if (!textChannelTypes.includes(message.channel.type)) return;
+
+    const member = message.member || (await message.guild.members.fetch(message.author.id).catch(() => null));
+
+    // Owner agent: natural-language server actions from rocksky1 ("delete this", "send ...", etc.)
+    try {
+      const handledByOwnerAgent = await extras.runOwnerAgent(message, member);
+      if (handledByOwnerAgent) return;
+    } catch (err) {
+      console.warn('[owner agent] error:', err.message);
+    }
+
+    // AI moderation runs in the background for non-staff members in public channels.
+    queueModeration(message, member);
+
+    if (!AI_CHAT_ENABLED) return;
+
+    const botId = client.user.id;
+    const mentioned = Boolean(message.mentions?.users?.has(botId)) || new RegExp(`<@!?${botId}>`).test(message.content);
+    let repliedToBot = false;
+    if (!mentioned && message.reference?.messageId) {
+      const ref =
+        message.channel.messages.cache.get(message.reference.messageId) ||
+        (await message.fetchReference().catch(() => null));
+      repliedToBot = Boolean(ref && ref.author && ref.author.id === botId);
+    }
+
+    const perms = member && message.channel.permissionsFor ? message.channel.permissionsFor(member) : null;
+    const isMod = Boolean(
+      perms?.has(PermissionFlagsBits.ManageMessages) ||
+        perms?.has(PermissionFlagsBits.ModerateMembers) ||
+        perms?.has(PermissionFlagsBits.Administrator) ||
+        member?.permissions?.has(PermissionFlagsBits.Administrator)
+    );
+
+    const explicit = mentioned || repliedToBot;
+    const supportChannel = isSupportChannel(message.channel);
+    const autoSupport = supportChannel && !isMod && !explicit;
+    if (!explicit && !autoSupport) return;
+    if (autoSupport && message.content.trim().length < 2) return;
+
+    const mem = getChannelMemory(message.channelId);
+    if (autoSupport && Date.now() - mem.lastAutoReplyAt < AI_COOLDOWN_MS) return;
+    if (mem.busy) return;
+    mem.busy = true;
+
+    try {
+      let prompt = cleanUserPrompt(message.content, botId, message.mentions);
+      if (!prompt) {
+        prompt = 'Hello! Introduce yourself briefly and ask how you can help with MineBots.';
+      }
+      const displayName =
+        member?.displayName || message.author.globalName || message.author.username || 'User';
+      const messages = buildChatMessages({
+        history: historyFor(mem),
+        userName: displayName,
+        content: prompt,
+        supportMode: supportChannel,
+      });
+
+      if (message.channel.sendTyping) await message.channel.sendTyping().catch(() => {});
+      const answer = await aiChat({ messages, maxTokens: 800, temperature: 0.65 });
+      remember(mem, 'user', `${displayName}: ${prompt}`);
+      remember(mem, 'assistant', answer);
+
+      const chunks = splitMessage(answer, 1900).slice(0, 4);
+      if (chunks.length) {
+        await message.reply({
+          content: chunks[0],
+          allowedMentions: { parse: [], repliedUser: true },
+        });
+        for (const chunk of chunks.slice(1)) {
+          await message.channel.send({ content: chunk, allowedMentions: { parse: [] } });
+        }
+      }
+    } catch (err) {
+      console.warn(`[AI chat] ${autoSupport ? 'support' : 'mention'} reply failed:`, err.message);
+      if (explicit) {
+        await message
+          .reply({
+            content: '⚠️ AI is unavailable right now. Please try again in a moment or open a ticket.',
+            allowedMentions: { parse: [], repliedUser: true },
+          })
+          .catch(() => {});
+      }
+    } finally {
+      mem.busy = false;
+      if (autoSupport) mem.lastAutoReplyAt = Date.now();
+    }
+  } catch (err) {
+    console.warn('[AI chat] message handler error:', err.message);
+  }
+}
+
+function wireClient(c) {
+  c.once('clientReady', onClientReady);
+  c.on('interactionCreate', onInteractionCreate);
+  c.on('messageCreate', onMessageCreate);
+}
+
+async function startBot() {
+  client = new Client({ intents: MESSAGE_INTENTS });
+  wireClient(client);
+  messageFeaturesEnabled = ENABLE_MESSAGE_CONTENT;
+  try {
+    await client.login(DISCORD_TOKEN);
+  } catch (err) {
+    const disallowed = /disallowed intents/i.test(err.message || '');
+    if (ENABLE_MESSAGE_CONTENT && disallowed) {
+      console.warn('⚠️ Message Content Intent is disabled in the Discord Developer Portal.');
+      console.warn(
+        '   AI mention/reply chat, AI moderation and ticket auto-support are OFF until you enable it:'
+      );
+      console.warn(
+        '   Developer Portal → your app → Bot → Privileged Gateway Intents → Message Content Intent (ON), then redeploy.'
+      );
+      console.warn('   Slash commands (/ai, /mb-*, /plans, /ping, moderation) still work.');
+      try {
+        client.destroy();
+      } catch {}
+      messageFeaturesEnabled = false;
+      client = new Client({ intents: BASE_INTENTS });
+      wireClient(client);
+      try {
+        await client.login(DISCORD_TOKEN);
+      } catch (err2) {
+        console.error('Discord login failed:', err2.message);
+        process.exit(1);
+      }
+    } else {
+      console.error('Discord login failed:', err.message);
+      process.exit(1);
+    }
+  }
+}
+
+startBot();

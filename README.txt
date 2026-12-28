@@ -2,13 +2,26 @@ MineBots — Full Discord Admin & SaaS Control Bot
 =================================================
 
 Controls both your Discord Server AND your live MineBots SaaS backend
-(payments, plans, permanent access, coupons, users, node status) via slash commands.
+(payments, plans, permanent access, coupons, users, node status) via slash commands,
+plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
+
+   Owner Agent (rocksky1): mention/reply to the bot in plain English/Hinglish, e.g.
+     @MineBots delete this            (reply to any message)
+     @MineBots send a professional announcement about our new plans
+     @MineBots start a giveaway for Nitro, 2 winners, 30 minutes
+     @MineBots ticket panel bhej do
+
+   Tickets: panel in #open-ticket -> Open Support Ticket button -> private staff channel
+   Giveaways: /giveaway start|end|reroll|list
 
 1. Discord Developer Portal Setup:
    - Open your bot application -> Bot -> Copy Token.
    - OAuth2 -> URL Generator -> check "bot" AND "applications.commands".
    - Bot Permissions -> check "Administrator".
    - Invite the bot to your server using that URL.
+   - For mention/reply chat, AI moderation and ticket auto-support:
+     Bot -> Privileged Gateway Intents -> enable "Message Content Intent" and Save.
+     (Without it the bot still runs slash commands and logs a warning.)
 
 2. Install & Run (Node 18+ required):
      npm install
@@ -18,6 +31,7 @@ Controls both your Discord Server AND your live MineBots SaaS backend
      MINEBOTS_ADMIN_EMAIL="npccraft666@gmail.com" \
      MINEBOTS_ADMIN_PASSWORD="YOUR_ADMIN_PASSWORD" \
      OWNER_IDS="YOUR_DISCORD_USER_ID" \
+     NVIDIA_API_KEY="nvapi-..." \
      npm start
 
    Windows PowerShell:
@@ -27,7 +41,13 @@ Controls both your Discord Server AND your live MineBots SaaS backend
      $env:MINEBOTS_ADMIN_EMAIL="npccraft666@gmail.com"
      $env:MINEBOTS_ADMIN_PASSWORD="YOUR_ADMIN_PASSWORD"
      $env:OWNER_IDS="YOUR_DISCORD_USER_ID"
+     $env:NVIDIA_API_KEY="nvapi-..."
      npm start
+
+   AI is optional: without NVIDIA_API_KEY the bot runs normally and AI commands
+   reply that AI is not configured. NVIDIA_API_URL, NVIDIA_MODEL and
+   NVIDIA_MODERATION_MODEL can be overridden in env (defaults: NVIDIA NIM,
+   nvidia/nemotron-3.5-super-vl-120b-a12b and meta/llama-3.1-8b-instruct).
 
 3. Key Slash Commands:
    SaaS Admin (Admin / OWNER_IDS only):
@@ -51,8 +71,22 @@ Controls both your Discord Server AND your live MineBots SaaS backend
      /lock  /  /unlock
      /announce <title> <message> [channel]
 
+   AI (NVIDIA):
+     /ai <prompt> [private]                  Ask MineBots AI anything
+     /mb-ai <question>                       [Admin] AI summary of live SaaS data
+     @MineBots <message> / reply to bot      AI auto-chat in any public channel
+     Ticket channels (SUPPORT category)      Automatic AI support replies for users
+     AI Moderation                           Auto-deletes clear scams/abuse & logs
+                                             to #mod-logs; staff are exempt
+
+   Tickets & Giveaways:
+     /ticket-panel                           [Admin] Post/refresh ticket panel
+     /close [reason]                         Close current ticket
+     /giveaway start|end|reroll|list         Giveaway management
+
    Public:
      /plans                                  Show MineBots pricing embed
      /ping                                   Check bot & backend latency
 
-Note: Never commit your real DISCORD_TOKEN or MINEBOTS_ADMIN_PASSWORD to GitHub.
+Note: Never commit your real DISCORD_TOKEN, MINEBOTS_ADMIN_PASSWORD or
+NVIDIA_API_KEY to GitHub.

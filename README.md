@@ -1,6 +1,13 @@
-# MineBots — Discord Admin & SaaS Control Bot
+# MineBots — Discord Admin, SaaS Control & AI Bot
 
-Discord.js v14 bot that controls both the **MineBots Discord server** and the **MineBots SaaS backend** (payments, plans, coupons, users, nodes, role sync) through slash commands.
+Discord.js v14 all-in-one bot that replaces every other bot on the server:
+
+- **MineBots SaaS control** — payments, plans, coupons, users, nodes, role sync (`/mb-*`)
+- **Full server moderation** — clear, timeout, kick, ban, lock, unlock, announce
+- **NVIDIA AI** (OpenAI SDK → NVIDIA NIM) — `/ai`, mention/reply chat, AI moderation, ticket assistant, admin insights
+- **Owner Agent** — owner `rocksky1` can just ping the bot in natural language: *"delete this"*, *"send a launch announcement"*, *"start a giveaway for Nitro 30 min"*, *"ticket panel bhej do"*
+- **Ticket system** — professional panel with Support button → modal → private ticket channel, staff ping, claim/close, transcript log
+- **Giveaways** — button entry, timed winners, reroll, persistent state
 
 ## Deploy to Render
 
@@ -8,12 +15,13 @@ Discord.js v14 bot that controls both the **MineBots Discord server** and the **
 
 1. Click the button above (or open <https://render.com/deploy?repo=https://github.com/rocksky1-dev/MineBots>).
 2. Connect GitHub if Render asks.
-3. When prompted, fill the two secret variables:
+3. Fill the three secret variables:
    - `DISCORD_TOKEN` — Discord bot token
    - `MINEBOTS_ADMIN_PASSWORD` — MineBots backend admin password (`npccraft666@gmail.com`)
+   - `NVIDIA_API_KEY` — NVIDIA API key from <https://build.nvidia.com> (starts with `nvapi-`)
 4. Click **Apply / Deploy**. Render reads `render.yaml`, builds with `npm install`, starts with `npm start`, and checks `/` for health.
 
-The other variables are already defined in [`render.yaml`](render.yaml):
+The non-secret variables are defined in [`render.yaml`](render.yaml):
 
 | Variable | Value |
 | --- | --- |
@@ -21,27 +29,114 @@ The other variables are already defined in [`render.yaml`](render.yaml):
 | `MINEBOTS_API_URL` | `https://minebots.onrender.com` |
 | `MINEBOTS_ADMIN_EMAIL` | `npccraft666@gmail.com` |
 | `OWNER_IDS` | `1306545074880118866` |
+| `NVIDIA_API_URL` | `https://integrate.api.nvidia.com/v1` |
+| `NVIDIA_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
+| `NVIDIA_MODERATION_MODEL` | `meta/llama-3.1-8b-instruct` |
+| `OPEN_TICKET_CHANNEL_ID` | `1587051131299954763` |
+| `TICKET_LOG_CHANNEL_ID` | `1587051189357514796` |
+
+### Enable Message Content Intent (for mentions, moderation & ticket AI)
+
+Mention/reply auto-chat, AI moderation and ticket auto-support read normal messages, so they need Discord's privileged **Message Content Intent**:
+
+1. Open <https://discord.com/developers/applications/1587046365978951774/bot>.
+2. Under **Privileged Gateway Intents**, turn **Message Content Intent** ON and save.
+3. Redeploy / restart the Render service.
+
+If the intent is not enabled, the bot does **not** crash: it logs a warning and runs in safe mode with all slash commands (`/ai`, `/mb-*`, `/plans`, `/ping`, moderation) working. You can check the live state at the service URL: `"messageFeaturesEnabled": true` means message features are active.
 
 After deploy, open the Render **Logs** tab and look for:
 
 ```text
-✦ MineBots Discord Admin Bot online as ...
-✦ Registered 21 slash commands on ...
+✦ MineBots Discord Admin Bot online as 𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀#9808
+✦ AI: ON (nvidia/nemotron-3.5-super-vl-120b-a12b | moderation: meta/llama-3.1-8b-instruct)
+✦ Message features (mention chat, AI moderation, ticket support): ON
+✦ Registered 26 slash commands on 𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀
 ```
+
+## AI features (NVIDIA NIM)
+
+All AI calls use the official `openai` SDK pointed at NVIDIA NIM (`https://integrate.api.nvidia.com/v1`) with `NVIDIA_API_KEY`, default model **`nvidia/nemotron-3.5-super-vl-120b-a12b`**. If the key is missing or invalid, normal slash commands still work and AI features fail gracefully.
+
+- **`/ai prompt [private]`** — ask the MineBots AI anything. It knows MineBots plans, pricing, features, dashboard links and buying steps, and replies in the user's language (English/Hindi/Hinglish). Use `private: true` for an ephemeral answer.
+- **Mention / reply auto-chat** — any normal user who `@mentions` the bot or replies to a bot message gets an AI answer. The bot keeps a short per-channel memory (last 16 messages, 30 minutes). It ignores bots and its own messages. Requires Message Content Intent.
+- **AI Moderation** — every non-staff message in public channels is classified in the background by `NVIDIA_MODERATION_MODEL`:
+  - `delete`: clear scams/phishing/malware/severe abuse → message is deleted, the user gets a short auto-deleting notice, and an embed is posted in the auto-detected `#mod-logs` channel (`AI_MOD_LOG_CHANNEL_ID` can override it).
+  - `review`: mild toxicity/suspicious messages → logged to `#mod-logs` for staff, message is not deleted.
+  - Staff/moderators and staff-only channels are exempt. Results are cached in memory for 15 minutes.
+- **Ticket / Support assistant** — in ticket channels under the **SUPPORT** category (e.g. `#open-ticket` or dynamic `ticket-*` channels), non-staff messages get an automatic support reply with troubleshooting steps. Staff can still talk normally; they get a reply only when they mention the bot. Add extra channels/categories with `AI_SUPPORT_CHANNEL_IDS` (comma-separated IDs). The assistant escalates refunds/account changes to human staff.
+- **`/mb-ai question`** — admin-only, read-only AI helper for live SaaS data. It fetches `/api/admin/overview` + `/api/admin/coupons`, sends a compact snapshot to the model, and answers questions like "pending payments summary" or "kaunse users ka plan expire ho raha hai?". It cannot approve/grant/revoke anything.
+
+### Owner Agent (rocksky1 only)
+
+When the owner (`OWNER_IDS` / server owner / `rocksky1`) mentions the bot, replies to it, or replies to any message with the bot mentioned, the AI turns the natural-language instruction into real server actions and executes them without confirmation:
+
+- **Delete** — reply to any message with *"delete this"* / *"ye message delete kar do"* (also has an instant non-AI fast path)
+- **Send** — *"send a Diwali sale announcement in #announcements"* / *"kuch accha sa motivational message bhej do"* → AI writes a professional, emoji-rich, Markdown-formatted message and sends it
+- **Purge** — *"purge 20 messages"*
+- **Punish** — *"timeout @user 10m spamming"*, *"kick @user"*, *"ban @user"*
+- **Giveaway** — *"start giveaway for Nike shoes, 2 winners, 30 min"*
+- **Ticket panel** — *"ticket panel bhej do"*
+
+Only the owner can use the agent. It replies with an embed confirmation showing exactly what was executed. Requires `ENABLE_MESSAGE_CONTENT` + Message Content Intent.
+
+### Ticket system
+
+- The bot posts/refreshes a professional ticket panel in `#open-ticket` on startup (and with `/ticket-panel`).
+- Clicking **🎫 Open Support Ticket** opens a modal (Subject + Describe your issue).
+- Submitting creates a private channel `ticket-username` under the SUPPORT category, visible only to the user and staff roles.
+- The bot posts **"🎫 How Can I Help You?"** with the user's issue, pings staff, adds **Claim Ticket** and **Close Ticket** buttons, and posts a quick AI suggestion.
+- Non-staff replies in ticket channels get further AI support replies. Staff can claim; opener or staff can close. Closed tickets are renamed `closed-*`, locked, and logged in `#ticket-logs`.
+- `/close [reason]` closes the current ticket.
+
+### Giveaways
+
+- `/giveaway start prize:<text> duration:<minutes> [winners] [channel]` — posts a rich giveaway embed with a **🎉 Enter Giveaway** button.
+- One entry per user; entries and schedule persist in `data/giveaways.json` (survives restarts).
+- When the timer ends the bot edits the message, disables the button, and announces winner(s).
+- `/giveaway end id:<id>` — end early • `/giveaway reroll id:<id>` — new winner • `/giveaway list` — active/recent giveaways.
+
+### AI environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `NVIDIA_API_KEY` | — | **Required for AI.** NVIDIA NIM API key (`nvapi-...`). |
+| `NVIDIA_API_URL` | `https://integrate.api.nvidia.com/v1` | NIM API base URL (OpenAI-compatible). |
+| `NVIDIA_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Chat, support and admin AI model. |
+| `NVIDIA_MODERATION_MODEL` | `meta/llama-3.1-8b-instruct` |
+| `OPEN_TICKET_CHANNEL_ID` | `1587051131299954763` |
+| `TICKET_LOG_CHANNEL_ID` | `1587051189357514796` | Fast moderation classifier model. |
+| `AI_ENABLED` | `true` | Master switch (AI also needs `NVIDIA_API_KEY`). |
+| `AI_CHAT_ENABLED` | `true` | Turns `/ai`, mention/reply chat and ticket assistant on/off. |
+| `AI_MODERATION_ENABLED` | `true` | Turns AI moderation on/off. |
+| `ENABLE_MESSAGE_CONTENT` | `true` | Requests Discord Message Content Intent (auto-falls back if not enabled in portal). |
+| `AI_SUPPORT_CHANNEL_IDS` | — | Extra channel/category IDs for ticket auto-support. |
+| `AI_MOD_LOG_CHANNEL_ID` | auto-detect `mod-logs` | Where AI moderation logs are posted. |
+| `AI_COOLDOWN_MS` | `3000` | Minimum gap between automatic ticket replies per channel. |
+
+If the configured model is unavailable (404/model error), the bot retries once with `NVIDIA_MODEL` as a fallback.
 
 ## Render free tier note
 
 Render free web services sleep after about 15 minutes without HTTP traffic, which takes the Discord bot offline. To keep it awake, ping the service URL (`https://<your-service>.onrender.com/`) every 5–10 minutes with a free uptime monitor such as UptimeRobot or a cron-job.org job. For guaranteed 24/7 uptime without pings, switch the service plan to Starter (or higher).
 
-## Slash commands
+## Slash commands (26)
 
-**SaaS admin (`/mb-*`):** `/mb-status`, `/mb-payments`, `/mb-approve`, `/mb-decline`, `/mb-grant`, `/mb-revoke`, `/mb-users`, `/mb-coupons`, `/mb-coupon-create`, `/mb-coupon-delete`, `/mb-role-sync`
+**Public:** `/ping`, `/plans`, `/ai`
+
+**Tickets:** `/ticket-panel` (admin), `/close`
+
+**Giveaways:** `/giveaway start|end|reroll|list` (admin/staff)
+
+**SaaS admin (`/mb-*`):** `/mb-status`, `/mb-ai`, `/mb-payments`, `/mb-approve`, `/mb-decline`, `/mb-grant`, `/mb-revoke`, `/mb-users`, `/mb-coupons`, `/mb-coupon-create`, `/mb-coupon-delete`, `/mb-role-sync`
 
 **Owner:** `/access`
 
 **Moderation:** `/clear`, `/timeout`, `/kick`, `/ban`, `/lock`, `/unlock`, `/announce`
 
-**Public:** `/ping`, `/plans`
+## Data files
+
+Runtime state is stored in `data/` (gitignored): `bot_admins.json`, `giveaways.json`, `tickets.json`, `ticket_panel.json`. On Render free tier the disk is ephemeral, so state resets on redeploy/restart (active giveaways still end immediately on boot if their time passed).
 
 ## Local run
 
