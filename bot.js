@@ -36,6 +36,8 @@ const {
   PermissionFlagsBits,
   EmbedBuilder,
   ChannelType,
+  AttachmentBuilder,
+  ActivityType,
 } = require('discord.js');
 const {
   chatCompletion,
@@ -45,9 +47,15 @@ const {
   splitMessage,
 } = require('./ai.js');
 const { createExtras } = require('./extras.js');
+const { createAgentTools } = require('./agent_tools.js');
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID || '1478234346229075978';
+const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '';
+const MEMBER_ROLE_ID = process.env.MEMBER_ROLE_ID || '';
+const MEMBER_ROLE_NAME = process.env.MEMBER_ROLE_NAME || 'Member';
+const WELCOME_GIF_PATH = path.join(__dirname, 'welcome.gif');
+const BOT_BANNER_PATH = path.join(__dirname, 'bot-banner.png');
 const API_URL = (process.env.MINEBOTS_API_URL || 'https://minebots.onrender.com').replace(/\/+$/, '');
 const ADMIN_EMAIL = process.env.MINEBOTS_ADMIN_EMAIL || '';
 const ADMIN_PASSWORD = process.env.MINEBOTS_ADMIN_PASSWORD || '';
@@ -408,7 +416,7 @@ async function logModeration(guild, payload) {
           inline: false,
         }
       )
-      .setFooter({ text: 'MineBots AI Moderation • NVIDIA' })
+      .setFooter({ text: 'Powered by MineBots • AI Moderation' })
       .setTimestamp();
     await logChannel.send({ embeds: [embed], allowedMentions: { parse: [] } });
   } catch (err) {
@@ -524,10 +532,35 @@ function buildCommands() {
     new SlashCommandBuilder().setName('ping').setDescription('Check Discord bot & MineBots backend latency'),
     new SlashCommandBuilder().setName('plans').setDescription('View MineBots plans, pricing & dashboard links'),
     new SlashCommandBuilder().setName('status').setDescription('Show live MineBots backend & Discord server status'),
+    new SlashCommandBuilder()
+      .setName('link')
+      .setDescription('Link your MineBots account using your code (e.g. MB-0SG5)')
+      .addStringOption((o) =>
+        o.setName('code').setDescription('Code from your MineBots Profile (e.g. MB-0SG5)').setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName('sync-roles')
+      .setDescription('[Admin] Give the Member role to all existing server members'),
+    new SlashCommandBuilder()
+      .setName('test-welcome')
+      .setDescription('[Admin] Preview the welcome channel ping, GIF & DM message'),
+    new SlashCommandBuilder()
+      .setName('emojis')
+      .setDescription('[Admin] Add or list the 20 bundled MineBots custom emojis (10 animated + 10 static)')
+      .addStringOption((o) =>
+        o
+          .setName('action')
+          .setDescription('Action to perform')
+          .setRequired(true)
+          .addChoices(
+            { name: 'add all', value: 'add_all' },
+            { name: 'list', value: 'list' }
+          )
+      ),
 
     new SlashCommandBuilder()
       .setName('ai')
-      .setDescription('Ask MineBots AI anything (powered by NVIDIA)')
+      .setDescription('Ask MineBots AI anything — Agentic Server & Web Control (Powered by MineBots)')
       .addStringOption((o) =>
         o.setName('prompt').setDescription('Your question or prompt').setRequired(true).setMaxLength(1500)
       )
@@ -753,10 +786,392 @@ const extras = createExtras({
 
 let client;
 
-const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages];
+const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMembers];
 const MESSAGE_INTENTS = ENABLE_MESSAGE_CONTENT
   ? [...BASE_INTENTS, GatewayIntentBits.MessageContent]
   : BASE_INTENTS;
+
+function makeWelcomeAttachment() {
+  if (fs.existsSync(WELCOME_GIF_PATH)) {
+    return new AttachmentBuilder(WELCOME_GIF_PATH, { name: 'welcome.gif' });
+  }
+  return null;
+}
+
+async function findMemberRole(guild) {
+  const roles = await guild.roles.fetch();
+  if (MEMBER_ROLE_ID && roles.has(MEMBER_ROLE_ID)) return roles.get(MEMBER_ROLE_ID);
+  const target = MEMBER_ROLE_NAME.toLowerCase();
+  return (
+    roles.find((r) => r && !r.managed && r.name.toLowerCase() === target) ||
+    roles.find((r) => r && !r.managed && r.name.toLowerCase().includes(target)) ||
+    null
+  );
+}
+
+async function findWelcomeChannel(guild) {
+  const channels = await guild.channels.fetch();
+  if (WELCOME_CHANNEL_ID && channels.has(WELCOME_CHANNEL_ID)) {
+    const ch = channels.get(WELCOME_CHANNEL_ID);
+    if (ch && ch.isTextBased()) return ch;
+  }
+  return (
+    channels.find((c) => c && c.isTextBased() && c.name && c.name.toLowerCase().includes('welcome')) ||
+    channels.find((c) => c && c.isTextBased() && c.name && c.name.toLowerCase().includes('join')) ||
+    null
+  );
+}
+
+async function syncAllMembersRole(guild) {
+  const role = await findMemberRole(guild);
+  if (!role) return { ok: false, error: `Role "${MEMBER_ROLE_NAME}" not found.` };
+  if (!role.editable) return { ok: false, error: `Move the bot role above "${role.name}" in Server Settings.` };
+  let members;
+  try {
+    members = await guild.members.fetch();
+  } catch (err) {
+    return { ok: false, error: `Enable "Server Members Intent" in Discord Developer Portal (${err.message}).` };
+  }
+  let assigned = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const m of members.values()) {
+    if (m.user.bot || m.roles.cache.has(role.id)) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      await m.roles.add(role, 'MineBots AutoRole sync');
+      assigned += 1;
+      await new Promise((r) => setTimeout(r, 180));
+    } catch {
+      failed += 1;
+    }
+  }
+  return { ok: true, roleName: role.name, total: members.size, assigned, skipped, failed };
+}
+
+function buildWelcomeEmbed(member, isDm = false) {
+  const count = member.guild?.memberCount || 0;
+  const desc = isDm
+    ? [
+        `✨ **Hey ${member.user.username}, welcome to MineBots!**`,
+        '',
+        '🚀 Run **24/7 Minecraft Java Bots** on Aternos & any server with full Auto Survival, Live Radar & Web Control!',
+        '',
+        '⚡ **Quick Start:**',
+        '• 🌐 **Dashboard:** [minebots-web.vercel.app](https://minebots-web.vercel.app)',
+        '• 💎 **Plans:** [View Plans](https://minebots-web.vercel.app/plans)',
+        '• 🔗 **Link Account:** Profile → **Link** → run `/link code:MB-XXXX`',
+        '',
+        '🎮 Enjoy your stay & reach out in a ticket anytime!',
+      ].join('\n')
+    : [
+        `🎉 **Hey <@${member.id}>, welcome to MineBots!**`,
+        '',
+        '🚀 Make your **Aternos / Java Server 24/7** with smart MineBots!',
+        `👤 **Member:** \`${member.user.tag || member.user.username}\``,
+        `💎 **Member #:** \`${count}\``,
+        '🛡️ **Auto-Role:** `Member` assigned automatically',
+        '',
+        '🔗 Link your account with `/link` • [Dashboard](https://minebots-web.vercel.app) • [Plans](https://minebots-web.vercel.app/plans)',
+      ].join('\n');
+
+  const emb = new EmbedBuilder()
+    .setColor(0x1677ff)
+    .setTitle(isDm ? '✨ WELCOME TO MINEBOTS ✨' : '✦ NEW MEMBER ARRIVED ✦')
+    .setDescription(desc)
+    .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
+    .setFooter({ text: 'MineBots • Make Aternos 24/7' })
+    .setTimestamp();
+  if (fs.existsSync(WELCOME_GIF_PATH)) {
+    emb.setImage('attachment://welcome.gif');
+  }
+  return emb;
+}
+
+async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {}) {
+  let chResult = 'skipped';
+  let dmResult = 'skipped';
+  if (sendChannel && member.guild) {
+    try {
+      const ch = await findWelcomeChannel(member.guild);
+      if (ch) {
+        const file = makeWelcomeAttachment();
+        await ch.send({
+          content: `✨ **Welcome <@${member.id}>!** 🎉`,
+          embeds: [buildWelcomeEmbed(member, false)],
+          files: file ? [file] : [],
+        });
+        chResult = `#${ch.name}`;
+      } else {
+        chResult = 'no-channel';
+      }
+    } catch (err) {
+      chResult = `err:${err.message}`;
+      console.warn('[Welcome Channel]', err.message);
+    }
+  }
+  if (sendDm && !member.user.bot) {
+    try {
+      const file = makeWelcomeAttachment();
+      await member.send({
+        content: `🚀 **Welcome to MineBots, ${member.user.username}!**`,
+        embeds: [buildWelcomeEmbed(member, true)],
+        files: file ? [file] : [],
+      });
+      dmResult = 'sent';
+    } catch {
+      dmResult = 'dm-closed';
+    }
+  }
+  return { chResult, dmResult };
+}
+
+async function onGuildMemberAdd(member) {
+  if (!member || member.user.bot) return;
+  // 1. Auto-assign Member role
+  try {
+    const role = await findMemberRole(member.guild);
+    if (role && role.editable && !member.roles.cache.has(role.id)) {
+      await member.roles.add(role, 'MineBots AutoRole on join');
+      console.log(`✦ AutoRole "${role.name}" assigned to ${member.user.tag || member.user.username}`);
+    }
+  } catch (err) {
+    console.warn('[AutoRole]', err.message);
+  }
+  // 2. Send welcome channel ping + GIF & animated DM
+  await sendWelcomeFlow(member, { sendDm: true, sendChannel: true });
+}
+
+async function applyBotBioAndBanner() {
+  try {
+    if (client.application) {
+      await client.application.edit({
+        description: 'MineBots — Make Aternos 24/7!\nRun smart Java bots with Auto Survival, Live Radar & Web Control.\nDashboard: https://minebots-web.vercel.app',
+      });
+      console.log('✦ Bot Bio (About Me) updated.');
+    }
+  } catch (err) {
+    console.warn('✦ Bot Bio update skipped:', err.message);
+  }
+  if (fs.existsSync(BOT_BANNER_PATH)) {
+    try {
+      const b64 = fs.readFileSync(BOT_BANNER_PATH).toString('base64');
+      await client.rest.patch('/users/@me', {
+        body: { banner: `data:image/png;base64,${b64}` },
+      });
+      console.log('✦ Bot profile banner updated from bot-banner.png!');
+    } catch (err) {
+      console.warn('✦ Bot banner auto-update skipped (you can also upload bot-banner.png in Discord Developer Portal → Bot → Banner):', err.message);
+    }
+  }
+}
+
+let _presenceTimer = null;
+function startAnimatedPresence() {
+  if (_presenceTimer) clearInterval(_presenceTimer);
+  // Safe Discord gateway rate limit (~4.5s per frame) so updates never get dropped or rate-limited
+  const intervalMs = Math.max(4000, parseInt(process.env.ACTIVITY_MS, 10) || 4500);
+  const frames = [
+    { text: '⚡ Mak...', type: ActivityType.Custom },
+    { text: '⚡ Making Aternos 24/7', type: ActivityType.Custom },
+    { text: '🚀 Making Aternos 24/7 ✨', type: ActivityType.Custom },
+    { text: '🌐 minebots-web...', type: ActivityType.Custom },
+    { text: '🌐 minebots-web.vercel.app', type: ActivityType.Custom },
+    { text: '👑 Made By...', type: ActivityType.Custom },
+    { text: '👑 Made By RockSky1 🔥', type: ActivityType.Custom },
+    { text: '🔗 Use /link to connect!', type: ActivityType.Custom },
+  ];
+  let idx = 0;
+  const tick = () => {
+    if (!client || !client.user) return;
+    const f = frames[idx % frames.length];
+    idx += 1;
+    try {
+      client.user.setPresence({
+        status: 'online',
+        activities: [{ name: f.text, state: f.text, type: f.type }],
+      });
+    } catch {}
+  };
+  tick();
+  _presenceTimer = setInterval(tick, intervalMs);
+  console.log(`✦ Animated Presence ON (${frames.length} frames, ${intervalMs}ms interval)`);
+}
+
+async function getModLogChannel(guild) {
+  if (!guild) return null;
+  const chans = await guild.channels.fetch().catch(() => null);
+  if (!chans) return null;
+  const envId = (process.env.MOD_LOG_CHANNEL_ID || '').trim();
+  if (envId && chans.has(envId)) {
+    const ch = chans.get(envId);
+    if (ch && ch.isTextBased()) return ch;
+  }
+  return (
+    chans.find((c) => c && c.isTextBased() && c.name && /mod[-_]?alert|mod[-_]?log|reports?|audit/.test(c.name.toLowerCase())) ||
+    null
+  );
+}
+
+const agentTools = createAgentTools({
+  apiRequest,
+  findMemberRole,
+  findWelcomeChannel,
+  syncAllMembersRole,
+  sendWelcomeFlow,
+  getModLogChannel,
+  emojisDir: path.join(__dirname, 'emojis'),
+  fs,
+  path,
+  EmbedBuilder,
+  PermissionFlagsBits,
+  ChannelType,
+});
+
+async function runAgenticAi(prompt, ctx) {
+  const catalog = agentTools.getToolCatalogText();
+  const sysPrompt = [
+    'You are MineBots AI Agent — a sharp, professional Discord & MineBots SaaS admin assistant.',
+    'You have REAL executable tools listed below. Whenever the user asks you to check, manage, DM, moderate, or control anything on Discord or MineBots Web, respond ONLY with a JSON tool call:',
+    '{"tool":"<tool_name>","args":{...}}',
+    'After receiving a tool result, you may call another tool OR give the final concise answer in plain text (no JSON wrapper).',
+    'Available Tools:',
+    catalog,
+  ].join('\n');
+
+  const messages = [
+    { role: 'system', content: sysPrompt },
+    { role: 'user', content: prompt },
+  ];
+  const actionsDone = [];
+  for (let step = 0; step < 4; step += 1) {
+    const raw = await aiChat({ messages, maxTokens: 700, timeoutMs: 35000 });
+    const txt = String(raw || '').trim();
+    const jsonMatch = txt.match(/\{[\s\S]*"tool"\s*:\s*"[^"]+"[\s\S]*\}/);
+    if (!jsonMatch) {
+      return { reply: txt || 'Done.', actionsDone };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonMatch[0]);
+    } catch {
+      return { reply: txt, actionsDone };
+    }
+    const toolName = String(parsed.tool || '').trim();
+    const toolArgs = parsed.args && typeof parsed.args === 'object' ? parsed.args : {};
+    const result = await agentTools.executeTool(toolName, toolArgs, ctx);
+    actionsDone.push(`${toolName}${result && result.ok === false ? ' (failed)' : ' ✓'}`);
+    messages.push({ role: 'assistant', content: jsonMatch[0] });
+    messages.push({
+      role: 'user',
+      content: `Tool "${toolName}" result: ${JSON.stringify(result).slice(0, 2200)}\nRespond concisely with the outcome or call the next tool if required.`,
+    });
+  }
+  return { reply: 'Completed requested actions.', actionsDone };
+}
+
+let _chatScanTimer = null;
+const _lastScannedMsg = new Map();
+function startChatModScanner() {
+  if (_chatScanTimer) clearInterval(_chatScanTimer);
+  const intervalMs = Math.max(30000, parseInt(process.env.CHAT_SCAN_MS, 10) || 60000);
+  const runScan = async () => {
+    if (!AI_ENABLED || !client || !client.isReady()) return;
+    const guild = await client.guilds.fetch(GUILD_ID).catch(() => null);
+    if (!guild) return;
+    const chans = await guild.channels.fetch().catch(() => null);
+    if (!chans) return;
+    const targetId = (process.env.CHAT_CHANNEL_ID || '').trim();
+    const targets = targetId && chans.has(targetId)
+      ? [chans.get(targetId)]
+      : [...chans.values()].filter((c) => c && c.isTextBased() && c.name && /^(chat|general|main|global)/.test(c.name.toLowerCase())).slice(0, 3);
+    if (!targets.length) return;
+    const modCh = await getModLogChannel(guild);
+
+    for (const ch of targets) {
+      try {
+        const lastId = _lastScannedMsg.get(ch.id);
+        const fetched = await ch.messages.fetch(lastId ? { after: lastId, limit: 25 } : { limit: 15 });
+        if (!fetched || !fetched.size) continue;
+        const sorted = [...fetched.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+        _lastScannedMsg.set(ch.id, sorted[sorted.length - 1].id);
+        if (!lastId) continue; // baseline first tick so old history isn't spammed
+
+        const human = sorted.filter((m) => !m.author.bot && (m.content || '').trim().length > 0);
+        if (!human.length) continue;
+
+        const batchText = human
+          .map((m) => `[id=${m.id}] ${m.author.username} (${m.author.id}): ${m.content.replace(/\n/g, ' ').slice(0, 260)}`)
+          .join('\n');
+
+        const verdictRaw = await aiChat({
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are a strict Discord chat moderator. Analyze messages for abuse, slurs, harassment, threats, scam links, or severe spam. Return ONLY a JSON array of flagged items (empty [] if clean): [{"msgId":"...","severity":"low|medium|high","reason":"short reason","action":"warn|delete_timeout|review"}].',
+            },
+            { role: 'user', content: batchText },
+          ],
+          maxTokens: 450,
+          timeoutMs: 25000,
+        });
+        const arrMatch = String(verdictRaw || '').match(/\[[\s\S]*\]/);
+        if (!arrMatch) continue;
+        let flagged = [];
+        try { flagged = JSON.parse(arrMatch[0]); } catch { continue; }
+        if (!Array.isArray(flagged) || !flagged.length) continue;
+
+        for (const item of flagged.slice(0, 5)) {
+          const msg = human.find((m) => m.id === String(item.msgId));
+          if (!msg) continue;
+          const sev = String(item.severity || 'medium').toLowerCase();
+          let autoTaken = 'Flagged for moderator review';
+          if (process.env.AUTO_MOD_ACT !== 'false' && sev === 'high') {
+            try {
+              if (msg.deletable) await msg.delete().catch(() => {});
+              const mem = await guild.members.fetch(msg.author.id).catch(() => null);
+              if (mem && mem.moderatable) {
+                await mem.timeout(5 * 60 * 1000, `MineBots AI Auto-Mod: ${item.reason || 'Abuse'}`).catch(() => {});
+                autoTaken = 'Message deleted + 5m timeout applied';
+              } else {
+                autoTaken = 'Message deleted';
+              }
+            } catch {}
+          }
+          if (modCh) {
+            await modCh.send({
+              embeds: [
+                new EmbedBuilder()
+                  .setColor(sev === 'high' ? 0xef4444 : sev === 'medium' ? 0xf59e0b : 0x1677ff)
+                  .setTitle(`🚨 Chat Mod Report (${sev.toUpperCase()})`)
+                  .setDescription(
+                    [
+                      `**User:** <@${msg.author.id}> (\`${msg.author.tag || msg.author.username}\` | \`${msg.author.id}\`)`,
+                      `**Channel:** <#${ch.id}>`,
+                      `**Proof Quote:** >>> ${msg.content.slice(0, 600)}`,
+                      `**Jump Link:** [Open Evidence Message](${msg.url})`,
+                      `**AI Reason:** ${String(item.reason || 'Inappropriate content')}`,
+                      `**Action:** ${autoTaken}`,
+                    ].join('\n')
+                  )
+                  .setThumbnail(msg.author.displayAvatarURL({ size: 128 }))
+                  .setFooter({ text: 'Powered by MineBots • 1-Min Auto Chat Scanner' })
+                  .setTimestamp(msg.createdAt),
+              ],
+            }).catch(() => {});
+          }
+        }
+      } catch (err) {
+        console.warn('[ChatScan]', ch.name, err.message);
+      }
+    }
+  };
+  _chatScanTimer = setInterval(runScan, intervalMs);
+  console.log(`✦ 1-Min AI Chat Mod Scanner ON (${intervalMs}ms, ${agentTools.count} agent tools ready)`);
+}
 
 async function onClientReady() {
   console.log(`\n✦ MineBots Discord Admin Bot online as ${client.user.tag}`);
@@ -780,6 +1195,19 @@ async function onClientReady() {
     console.warn('Ticket panel setup skipped:', err.message);
   }
   await extras.onReady();
+  if (process.env.AUTO_SET_BANNER !== 'false') { applyBotBioAndBanner().catch(() => {}); }
+  startAnimatedPresence();
+  startChatModScanner();
+  // AutoRole backfill for existing members in background
+  client.guilds.fetch(GUILD_ID).then((g) => {
+    syncAllMembersRole(g).then((res) => {
+      if (res.ok) {
+        console.log(`✦ AutoRole sync (${res.roleName}): +${res.assigned} assigned, ${res.skipped} already had role, ${res.failed} failed`);
+      } else {
+        console.warn('✦ AutoRole sync skipped:', res.error);
+      }
+    }).catch((err) => console.warn('✦ AutoRole sync error:', err.message));
+  }).catch(() => {});
 }
 
 async function onInteractionCreate(interaction) {
@@ -849,6 +1277,177 @@ async function onInteractionCreate(interaction) {
       }
     }
 
+    if (commandName === 'link') {
+      const code = interaction.options.getString('code', true).trim().toUpperCase();
+      await interaction.deferReply({ ephemeral: true });
+      const data = await apiRequest('/api/admin/discord/link-verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          code,
+          discordId: interaction.user.id,
+          discordTag: interaction.user.tag || interaction.user.username,
+        }),
+      });
+      if (!data.ok || !data.user) {
+        return interaction.editReply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0xef4444)
+              .setTitle('Link Failed')
+              .setDescription(data.error || 'Invalid or expired link code. Generate a fresh code from your MineBots Profile.'),
+          ],
+        });
+      }
+      const u = data.user;
+      const assignedRoles = [];
+      let roleNote = '';
+      if (interaction.guild && interaction.member && interaction.guild.roles) {
+        try {
+          const allRoles = await interaction.guild.roles.fetch();
+          const wantNames = [];
+          if (u.planActive) {
+            if (u.isPermanent) wantNames.push('permanent', 'lifetime', 'vip');
+            if (u.planName) wantNames.push(String(u.planName).toLowerCase().replace(/\s*active$/i, '').trim());
+            if (u.planId) wantNames.push(String(u.planId).toLowerCase());
+            wantNames.push('customer', 'buyer', 'active');
+          }
+          wantNames.push('linked', 'verified');
+          const matched = allRoles.filter((r) => {
+            if (!r || !r.editable || r.managed) return false;
+            const rn = r.name.toLowerCase();
+            return wantNames.some((w) => w && (rn === w || rn.includes(w)));
+          });
+          for (const role of matched.values()) {
+            if (!interaction.member.roles.cache.has(role.id)) {
+              await interaction.member.roles.add(role, 'MineBots account link sync');
+            }
+            assignedRoles.push(role.name);
+          }
+        } catch (err) {
+          roleNote = '\n*Note: Could not assign role automatically — move the bot role above plan roles in Server Settings.*';
+        }
+      }
+      const planLabel = u.planActive
+        ? (u.isPermanent ? 'Permanent Access' : `${u.planName || 'Active'} (${u.maxBots || 1} bots)`)
+        : 'No Active Plan';
+      return interaction.editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x1677ff)
+            .setTitle('Account Linked Successfully')
+            .setDescription(
+              [
+                `**MineBots Account:** ${u.name || 'User'}`,
+                `**Plan:** ${planLabel}`,
+                assignedRoles.length ? `**Roles Synced:** ${assignedRoles.map((n) => `\`${n}\``).join(', ')}` : '**Roles Synced:** None matched in server',
+                roleNote,
+              ].filter(Boolean).join('\n')
+            ),
+        ],
+      });
+    }
+
+    if (commandName === 'sync-roles') {
+      if (!isSaaSAdmin(interaction)) {
+        return interaction.reply({ content: '🚫 Admin only command.', ephemeral: true });
+      }
+      await interaction.deferReply({ ephemeral: true });
+      const res = await syncAllMembersRole(interaction.guild);
+      if (!res.ok) {
+        return interaction.editReply({ content: `⚠️ ${res.error}` });
+      }
+      return interaction.editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x22c55e)
+            .setTitle('🛡️ AutoRole Sync Complete')
+            .setDescription(
+              [
+                `**Role:** \`${res.roleName}\``,
+                `**Total Members:** \`${res.total}\``,
+                `**Newly Assigned:** \`${res.assigned}\``,
+                `**Skipped (Already / Bots):** \`${res.skipped}\``,
+                res.failed ? `**Failed:** \`${res.failed}\`` : '',
+              ].filter(Boolean).join('\n')
+            ),
+        ],
+      });
+    }
+
+    if (commandName === 'test-welcome') {
+      if (!isSaaSAdmin(interaction)) {
+        return interaction.reply({ content: '🚫 Admin only command.', ephemeral: true });
+      }
+      await interaction.deferReply({ ephemeral: true });
+      const res = await sendWelcomeFlow(interaction.member, { sendDm: true, sendChannel: true });
+      return interaction.editReply({
+        content: `✅ Welcome preview triggered!\n• Channel: \`${res.chResult}\`\n• DM: \`${res.dmResult}\``,
+      });
+    }
+
+    if (commandName === 'emojis') {
+      if (!isSaaSAdmin(interaction)) {
+        return interaction.reply({ content: '🚫 Admin only command.', ephemeral: true });
+      }
+      const action = interaction.options.getString('action', true);
+      const emojisDir = path.join(__dirname, 'emojis');
+      if (!fs.existsSync(emojisDir)) {
+        return interaction.reply({ content: '⚠️ `emojis/` folder not found in bot directory.', ephemeral: true });
+      }
+      const files = fs.readdirSync(emojisDir).filter((f) => /\.(png|gif)$/i.test(f)).sort();
+      if (action === 'list') {
+        const list = files.map((f) => `• \`${path.parse(f).name}\` (${f.endsWith('.gif') ? 'animated' : 'static'})`).join('\n');
+        return interaction.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0x1677ff)
+              .setTitle(`MineBots Emojis (${files.length})`)
+              .setDescription(list || 'No emojis bundled.'),
+          ],
+          ephemeral: true,
+        });
+      }
+      await interaction.deferReply({ ephemeral: true });
+      const existing = await interaction.guild.emojis.fetch();
+      const existingNames = new Set(existing.map((e) => (e.name || '').toLowerCase()));
+      let added = 0;
+      let skipped = 0;
+      const errors = [];
+      for (const f of files) {
+        const name = path.parse(f).name;
+        if (existingNames.has(name.toLowerCase())) {
+          skipped += 1;
+          continue;
+        }
+        try {
+          await interaction.guild.emojis.create({
+            attachment: path.join(emojisDir, f),
+            name,
+            reason: 'MineBots /emojis add all',
+          });
+          added += 1;
+          await new Promise((r) => setTimeout(r, 700));
+        } catch (err) {
+          errors.push(`${name}: ${err.message}`);
+        }
+      }
+      return interaction.editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(errors.length ? 0xf59e0b : 0x22c55e)
+            .setTitle('MineBots Emojis Upload Complete')
+            .setDescription(
+              [
+                `**Total Bundled:** \`${files.length}\``,
+                `**Added:** \`${added}\``,
+                `**Already Existed (Skipped):** \`${skipped}\``,
+                errors.length ? `**Errors (${errors.length}):**\n${errors.slice(0, 5).join('\n')}` : '',
+              ].filter(Boolean).join('\n')
+            ),
+        ],
+      });
+    }
+
     if (commandName === 'ai') {
       const prompt = interaction.options.getString('prompt', true).trim();
       const isPrivate = Boolean(interaction.options.getBoolean('private'));
@@ -860,26 +1459,40 @@ async function onInteractionCreate(interaction) {
       }
       await interaction.deferReply({ ephemeral: isPrivate });
       try {
-        const answer = await aiChat({
-          messages: buildChatMessages({
-            history: [],
-            userName: interaction.user.username,
-            content: prompt,
-            supportMode: false,
-          }),
-          maxTokens: 900,
-          timeoutMs: 40000,
-        });
+        const adminMode = isSaaSAdmin(interaction);
+        let answer = '';
+        let actionsDone = [];
+        if (adminMode) {
+          const res = await runAgenticAi(prompt, {
+            guild: interaction.guild,
+            channel: interaction.channel,
+            member: interaction.member,
+            actorTag: interaction.user.tag || interaction.user.username,
+          });
+          answer = res.reply;
+          actionsDone = res.actionsDone || [];
+        } else {
+          answer = await aiChat({
+            messages: buildChatMessages({
+              history: [],
+              userName: interaction.user.username,
+              content: prompt,
+              supportMode: false,
+            }),
+            maxTokens: 900,
+            timeoutMs: 40000,
+          });
+        }
         const chunks = splitMessage(answer, 3900);
-        await interaction.editReply({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(0x8b5cf6)
-              .setAuthor({ name: 'MineBots AI', iconURL: client.user.displayAvatarURL() })
-              .setDescription(chunks[0] || 'No answer.')
-              .setFooter({ text: 'Powered by NVIDIA • MineBots AI' }),
-          ],
-        });
+        const embed = new EmbedBuilder()
+          .setColor(0x1677ff)
+          .setAuthor({ name: adminMode ? 'MineBots AI Agent' : 'MineBots AI', iconURL: client.user.displayAvatarURL() })
+          .setDescription(chunks[0] || 'Done.')
+          .setFooter({ text: 'Powered by MineBots • AI Agent' });
+        if (actionsDone.length) {
+          embed.addFields({ name: 'Tools Executed', value: actionsDone.map((a) => `\`${a}\``).join(' • ').slice(0, 1024) });
+        }
+        await interaction.editReply({ embeds: [embed] });
         for (const chunk of chunks.slice(1, 3)) {
           await interaction.followUp({ content: chunk, ephemeral: isPrivate });
         }
@@ -1032,7 +1645,7 @@ async function onInteractionCreate(interaction) {
               .setColor(0x8b5cf6)
               .setTitle('🤖 MineBots SaaS AI')
               .setDescription(answer.slice(0, 4000))
-              .setFooter({ text: 'Read-only AI summary • Powered by NVIDIA' })
+              .setFooter({ text: 'Powered by MineBots • AI Summary' })
               .setTimestamp(),
           ],
         });
@@ -1349,6 +1962,7 @@ function wireClient(c) {
   c.once('clientReady', onClientReady);
   c.on('interactionCreate', onInteractionCreate);
   c.on('messageCreate', onMessageCreate);
+  c.on('guildMemberAdd', onGuildMemberAdd);
 }
 
 async function startBot() {
@@ -1359,7 +1973,7 @@ async function startBot() {
     await client.login(DISCORD_TOKEN);
   } catch (err) {
     const disallowed = /disallowed intents/i.test(err.message || '');
-    if (ENABLE_MESSAGE_CONTENT && disallowed) {
+    if (disallowed) {
       console.warn('⚠️ Message Content Intent is disabled in the Discord Developer Portal.');
       console.warn(
         '   AI mention/reply chat, AI moderation and ticket auto-support are OFF until you enable it:'
@@ -1372,7 +1986,8 @@ async function startBot() {
         client.destroy();
       } catch {}
       messageFeaturesEnabled = false;
-      client = new Client({ intents: BASE_INTENTS });
+      const SAFE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages];
+      client = new Client({ intents: SAFE_INTENTS });
       wireClient(client);
       try {
         await client.login(DISCORD_TOKEN);

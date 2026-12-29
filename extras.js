@@ -331,7 +331,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       : '⚠️ **Unavailable** — backend is not responding';
     const botsLine = `${data.botsOnline > 0 ? '🟢' : '⚪'} **${data.botsOnline}** online • **${data.botsTotal}** total`;
     const aiLine = data.ai?.enabled
-      ? `🟢 **Online** • \`${data.ai.model || 'NVIDIA NIM'}\``
+      ? `🟢 **Online** • \`${'MineBots AI Engine'}\``
       : data.ai?.configured
         ? '🟡 Configured (switched off)'
         : '⚪ Not configured';
