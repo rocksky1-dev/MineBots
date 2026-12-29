@@ -176,9 +176,17 @@ function register(add, h) {
       const ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
       if (!ch) return { ok: false, error: 'Channel not found.' };
       const actor = ctx.member?.user || { id: ctx.actorId || '0', tag: ctx.actorTag || 'MineBots AI Agent' };
+      const chName = ch.name;
       const r = await e.closeTicket(ctx.guild, ch, actor, a.reason || 'Closed by AI Agent');
       if (!r.ok) return { ok: false, error: r.error };
-      return { ok: true, channel: ch.name, summary: `Ticket closed in #${ch.name}` };
+      const parts = [`Ticket closed in #${chName}`];
+      parts.push(r.deleted ? 'channel deleted' : 'channel archived (delete failed)');
+      parts.push(
+        r.dmSent
+          ? `transcript ${r.transcriptFile || 'file'} (${r.messages || 0} messages) sent to ticket owner via DM`
+          : `transcript DM failed${r.dmError ? `: ${r.dmError}` : ''}${r.transcriptFile ? ` (file ${r.transcriptFile} kept in staff log)` : ''}`
+      );
+      return { ok: true, deleted: Boolean(r.deleted), dmSent: Boolean(r.dmSent), transcriptFile: r.transcriptFile || null, messages: r.messages || 0, summary: parts.join(' • ') };
     });
 
   add('refresh_server_status', T, 'Refresh the live Server Status embed and voice-channel counters now.',

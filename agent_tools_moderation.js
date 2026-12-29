@@ -307,13 +307,13 @@ function register(add, h) {
       }
     });
 
-  add('mass_dm_role', C, 'DM every human member of a role (max 50, 500ms delay).',
+  add('mass_dm_role', C, 'DM every human member of a role (max 200, 500ms delay).',
     { role: 'role id/mention/name', title: 'optional embed title', message: 'message text' },
     async (ctx, a) => {
       const r = await findRole(ctx.guild, a.role);
       if (!r) return { ok: false, error: 'Role not found.' };
       if (!a.message) return { ok: false, error: 'Message required.' };
-      const members = [...r.members.values()].filter((m) => !m.user.bot).slice(0, 50);
+      const members = [...r.members.values()].filter((m) => !m.user.bot).slice(0, 200);
       let sent = 0; let failed = 0;
       for (const m of members) {
         try {
@@ -323,6 +323,56 @@ function register(add, h) {
         await new Promise((res) => setTimeout(res, 500));
       }
       return { ok: true, role: r.name, targeted: members.length, sent, failed, summary: `DM sent to ${sent}/${members.length} member(s) with role "${r.name}" (${failed} failed)` };
+    },
+    { ownerOnly: true });
+
+  add('mass_dm_all', C, 'Owner-only: DM every human member of the server (optional role filter). Max 200 per run, 500ms delay.',
+    { message: 'message text', title: 'optional embed title', role: 'optional role id/name/mention to filter recipients' },
+    async (ctx, a) => {
+      if (!a.message) return { ok: false, error: 'Message required.' };
+      let fetched = null;
+      try {
+        fetched = await ctx.guild.members.fetch();
+      } catch {
+        return { ok: false, error: 'Could not fetch server members (Server Members Intent may be off).' };
+      }
+      let list = [...fetched.values()].filter((m) => m && m.user && !m.user.bot);
+      if (a.role) {
+        const r = await findRole(ctx.guild, a.role);
+        if (!r) return { ok: false, error: 'Role not found.' };
+        const roleMembers = r.members ? new Set(r.members.keys()) : new Set();
+        list = list.filter((m) => roleMembers.has(m.id) || (m.roles && m.roles.cache && m.roles.cache.has(r.id)));
+      }
+      const total = list.length;
+      const targets = list.slice(0, 200);
+      let sent = 0; let failed = 0;
+      for (const m of targets) {
+        try {
+          await m.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(0x1677ff)
+                .setTitle(String(a.title || `Message from ${ctx.guild.name}`).slice(0, 200))
+                .setDescription(String(a.message).slice(0, 3900))
+                .setFooter({ text: 'MineBots • Official Notification • RockSky1' })
+                .setTimestamp(),
+            ],
+          });
+          sent += 1;
+        } catch {
+          failed += 1;
+        }
+        await new Promise((res) => setTimeout(res, 500));
+      }
+      return {
+        ok: true,
+        totalMembers: total,
+        targeted: targets.length,
+        sent,
+        failed,
+        skipped: Math.max(0, total - targets.length),
+        summary: `DM sent to ${sent}/${targets.length} member(s)${total > targets.length ? ` (${total - targets.length} over the 200 cap skipped)` : ''} • ${failed} failed`,
+      };
     },
     { ownerOnly: true });
 

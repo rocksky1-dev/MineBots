@@ -5,21 +5,39 @@ Controls both your Discord Server AND your live MineBots SaaS backend
 (payments, plans, permanent access, coupons, users, node status) via slash commands,
 plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
 
-   Owner Agent (rocksky1): mention/reply to the bot in plain English/Hinglish, e.g.
-     @MineBots delete this            (reply to any message)
-     @MineBots send a professional announcement about our new plans
-     @MineBots start a giveaway for Nitro, 2 winners, 30 minutes
-     @MineBots ticket panel bhej do
+   Maker / owner: RockSky1 (Discord username rocksky1, ID 1306545074880118866).
+   The bot knows RockSky1 made it, recognises the owner by ID/username, and obeys
+   the owner's instructions with full access (all 133 tools).
 
-   Tickets: panel in #open-ticket -> Open Support Ticket button -> private staff channel
+   Owner Agent (rocksky1, full access): just type in chat or DM the bot in
+   English/Hinglish, e.g.
+     sabko DM bhej do: kal maintenance hai   (mass DM every member)
+     delete this                             (reply to any message)
+     send a professional announcement about our new plans
+     start a giveaway for Nitro, 2 winners, 30 minutes
+     ticket panel bhej do
+   Triggers: mention/reply to bot, keyword "MineBot", ai/bot/owner/commands
+   channels, command-like sentences, or any DM. Replies show "Tools Executed".
+
+   Tickets: panel in #open-ticket -> Open Support Ticket button -> private staff channel.
+   On close (button, /close, or AI close_ticket): full chat transcript (.txt file) is
+   DM'd to the ticket user, logged to #ticket-logs, and the channel is deleted.
    Giveaways: /giveaway start|end|reroll|list
 
-   Welcome: join par auto Member role + welcome channel post + DM, with the welcome GIF
-   personalized (member ka naam blank box me render hota hai).
+   Website answers: asking for the website / web link / dashboard gives
+   https://minebots-web.vercel.app (+ /plans), never a Discord invite link.
 
-   AI Agent (/ai + /tools): owner/admin/staff get 132 real executable tools
-   (Discord server management, moderation, tickets, giveaways, status, MineBots SaaS
-   backend) with clean human-friendly replies and a "Tools Executed" summary.
+   Custom emojis: all bot output uses the server's animated custom emojis
+   (mb_a_*, mb_*, see emojis.js + emojis/ folder) instead of unicode emojis.
+
+   Welcome: join par auto Member role + welcome channel post + DM, with the welcome GIF
+   personalized (member ka naam blank box me render hota hai). Needs Server Members
+   Intent too.
+
+   AI Agent (/ai + /tools): owner/admin/staff get 133 real executable tools
+   (owner 133, admin 124, staff 103; Discord management, moderation, mass DMs,
+   tickets, giveaways, status, MineBots SaaS backend) with clean human-friendly
+   replies and a "Tools Executed" summary.
 
 1. Discord Developer Portal Setup:
    - Open your bot application -> Bot -> Copy Token.
@@ -27,8 +45,11 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
    - Bot Permissions -> check "Administrator".
    - Invite the bot to your server using that URL.
    - For mention/reply chat, AI moderation and ticket auto-support:
-     Bot -> Privileged Gateway Intents -> enable "Message Content Intent" and Save.
-     (Without it the bot still runs slash commands and logs a warning.)
+     Bot -> Privileged Gateway Intents -> enable BOTH "Message Content Intent" and
+     "Server Members Intent" and Save. (Message Content is needed for mention/reply
+     chat, AI moderation and ticket support; Server Members for the welcome flow,
+     member list and mass DMs. Without them the bot still runs slash commands and
+     logs a warning.)
 
 2. Install & Run (Node 18+ required):
      npm install
@@ -89,7 +110,7 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
 
    Tickets & Giveaways:
      /ticket-panel                           [Admin] Post/refresh ticket panel
-     /close [reason]                         Close current ticket
+     /close [reason]                         Close ticket: transcript file -> user DM, channel deleted
      /giveaway start|end|reroll|list         Giveaway management
 
    Public:

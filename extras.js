@@ -20,6 +20,7 @@ const {
   TextInputStyle,
   PermissionFlagsBits,
   ChannelType,
+  AttachmentBuilder,
 } = require('discord.js');
 const {
   buildOwnerPlanMessages,
@@ -27,6 +28,7 @@ const {
   buildChatMessages,
   splitMessage,
 } = require('./ai.js');
+const { brandText, brandEmbed, ui, buttonEmoji } = require('./emojis.js');
 
 const DATA_DIR = path.join(__dirname, 'data');
 const GW_FILE = path.join(DATA_DIR, 'giveaways.json');
@@ -134,19 +136,19 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     );
   }
 
-  async function sendLog(guild, embed) {
+  async function sendLog(guild, embed, files = []) {
     try {
       let ch = guild.channels.cache.get(TICKET_LOG_CHANNEL_ID);
       if (!ch) ch = findChannelByName(guild, ['ticket-log', 'ticketlog', 'ticket log']);
-      if (ch) await ch.send({ embeds: [embed], allowedMentions: { parse: [] } });
+      if (ch) await ch.send({ embeds: [embed], files, allowedMentions: { parse: [] } });
     } catch (err) {
       console.warn('[ticket log]', err.message);
     }
   }
 
   // ---------------- tickets ----------------
-  function ticketPanelPayload() {
-    const embed = new EmbedBuilder()
+  function ticketPanelPayload(guild) {
+    const embed = brandEmbed(new EmbedBuilder()
       .setColor(COLORS.brand)
       .setTitle('🎫  MineBots • Support Center')
       .setDescription(
@@ -167,26 +169,29 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
           '',
           '🔒 *Tickets are private — only you and our staff can see them.*',
           '⚠️ *Do not open duplicate tickets. Please wait patiently for a reply.*',
+          '',
+          '### 📄 Ticket closing',
+          'When a ticket is closed, the full chat transcript is sent to your **DM** as a file and the ticket channel is deleted.',
         ].join('\n')
       )
       .setFooter({ text: 'MineBots Support • Fast • Secure • Always Online', iconURL: client().user?.displayAvatarURL?.() })
-      .setTimestamp();
+      .setTimestamp(), guild);
 
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId('mb_ticket_open')
         .setLabel('Open Support Ticket')
-        .setEmoji('🎫')
+        .setEmoji(buttonEmoji(guild, 'ticket') || '🎫')
         .setStyle(ButtonStyle.Primary),
       new ButtonBuilder()
         .setURL('https://minebots-web.vercel.app/plans')
         .setLabel('View Plans')
-        .setEmoji('💎')
+        .setEmoji(buttonEmoji(guild, 'diamond') || '💎')
         .setStyle(ButtonStyle.Link),
       new ButtonBuilder()
         .setURL('https://minebots-web.vercel.app')
         .setLabel('Dashboard')
-        .setEmoji('🌐')
+        .setEmoji(buttonEmoji(guild, 'dashboard') || '🌐')
         .setStyle(ButtonStyle.Link)
     );
 
@@ -196,7 +201,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
   async function postTicketPanel(guild, channel, forceNew = false) {
     const target = channel || guild.channels.cache.get(OPEN_TICKET_CHANNEL_ID);
     if (!target) return { ok: false, error: 'Open-ticket channel not found.' };
-    const payload = ticketPanelPayload();
+    const payload = ticketPanelPayload(guild);
     const saved = readJson(PANEL_FILE, {});
     let existing = null;
     if (!forceNew && saved.channelId === target.id && saved.messageId) {
@@ -236,28 +241,28 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     return guild.channels.cache.get(STATUS_CHANNEL_ID) || findChannelByName(guild, ['server-status', 'serverstatus']);
   }
 
-  function statusButtons() {
+  function statusButtons(guild) {
     return new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId('mb_status_refresh')
         .setLabel('Refresh Status')
-        .setEmoji('🔄')
+        .setEmoji(buttonEmoji(guild, 'timer') || '🔄')
         .setStyle(ButtonStyle.Secondary),
       new ButtonBuilder()
         .setURL('https://minebots-web.vercel.app/plans')
         .setLabel('View Plans')
-        .setEmoji('💎')
+        .setEmoji(buttonEmoji(guild, 'diamond') || '💎')
         .setStyle(ButtonStyle.Link)
     );
   }
 
-  function statusPlaceholderEmbed() {
-    return new EmbedBuilder()
+  function statusPlaceholderEmbed(guild) {
+    return brandEmbed(new EmbedBuilder()
       .setColor(COLORS.brand)
       .setTitle('⚡  𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀  •  Live Server Status')
       .setDescription('> **Loading live status…**\n\nPlease wait a moment, the status refreshes automatically.')
       .setFooter({ text: 'MineBots Live Status • Auto-updates every 60s' })
-      .setTimestamp();
+      .setTimestamp(), guild);
   }
 
   async function collectStatus(guild) {
@@ -322,7 +327,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     return `${m}m`;
   }
 
-  function buildStatusEmbed(data) {
+  function buildStatusEmbed(data, guild = null) {
     const ok = '<a:mb_check:1587050992619491338>';
     const online = '<a:mb_online:1587051014790324234>';
     const logo = '<a:mb_logo:1587051010826838159>';
@@ -359,7 +364,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       )
       .setFooter({ text: 'MineBots Live Status • Auto-updates every 60s' })
       .setTimestamp(data.updatedAt);
-    return embed;
+    return brandEmbed(embed, guild || (client()?.guilds?.cache?.get(guildId) || null));
   }
 
   async function ensureStatusMessage(guild) {
@@ -383,14 +388,14 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     if (!msg && found.length) msg = found[0];
     if (!msg) {
       msg = await ch.send({
-        embeds: [statusPlaceholderEmbed()],
-        components: [statusButtons()],
+        embeds: [statusPlaceholderEmbed(guild)],
+        components: [statusButtons(guild)],
         allowedMentions: { parse: [] },
       });
       found = [];
     } else {
       // Keep only one live status message, keep components fresh.
-      await msg.edit({ components: [statusButtons()] }).catch(() => {});
+      await msg.edit({ components: [statusButtons(guild)] }).catch(() => {});
     }
     for (const dup of found) if (dup.id !== msg.id) await dup.delete().catch(() => {});
     writeJson(STATUS_FILE, { channelId: ch.id, messageId: msg.id });
@@ -419,14 +424,14 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     const msg = await ensureStatusMessage(g);
     if (!msg) return null;
     const data = await collectStatus(g);
-    await msg.edit({ embeds: [buildStatusEmbed(data)], components: [statusButtons()] }).catch((err) => console.warn('[status] edit failed:', err.message));
+    await msg.edit({ embeds: [buildStatusEmbed(data, g)], components: [statusButtons(g)] }).catch((err) => console.warn('[status] edit failed:', err.message));
     await updateStatusVoiceChannels(g, data);
     return data;
   }
 
   async function getStatusEmbed(guild) {
     const g = guild || (client().guilds.cache.get(guildId) || (await client().guilds.fetch(guildId)));
-    return buildStatusEmbed(await collectStatus(g));
+    return buildStatusEmbed(await collectStatus(g), g);
   }
 
   function startStatusLoop() {
@@ -542,7 +547,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       .join(' ');
     const issueSafe = stripEveryone(String(issue || '').trim()).slice(0, 1000);
 
-    const header = new EmbedBuilder()
+    const header = brandEmbed(new EmbedBuilder()
       .setColor(COLORS.brand)
       .setAuthor({ name: `${user.username} • Support Ticket`, iconURL: user.displayAvatarURL?.() })
       .setTitle('🎫 How Can I Help You?')
@@ -557,26 +562,28 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
           '• Please share **screenshots, plan name or payment UTR** if relevant',
           '• Do **not** open duplicate tickets or ping staff repeatedly',
           '• A staff member will **claim** this ticket soon ✅',
+          '',
+          '> 📄 When this ticket is closed, the full chat transcript is sent to your **DM** as a file and the channel is deleted.',
         ].join('\n')
       )
       .setFooter({ text: 'MineBots Support • A staff member will be with you shortly' })
-      .setTimestamp();
+      .setTimestamp(), guild);
 
     const buttons = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId(`mb_ticket_claim:${channel.id}`)
         .setLabel('Claim Ticket')
-        .setEmoji('🙋')
+        .setEmoji(buttonEmoji(guild, 'check') || '🙋')
         .setStyle(ButtonStyle.Success),
       new ButtonBuilder()
         .setCustomId(`mb_ticket_close:${channel.id}`)
         .setLabel('Close Ticket')
-        .setEmoji('🔒')
+        .setEmoji(buttonEmoji(guild, 'lock') || '🔒')
         .setStyle(ButtonStyle.Danger)
     );
 
     await channel.send({
-      content: `${staffMention ? staffMention + ' ' : ''}🔔 New support ticket from <@${user.id}>!`,
+      content: brandText(`${staffMention ? staffMention + ' ' : ''}🔔 New support ticket from <@${user.id}>!`, guild),
       embeds: [header],
       components: [buttons],
       allowedMentions: { roles: findStaffRoles(guild).map((r) => r.id), users: [user.id] },
@@ -586,7 +593,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     const guideCh = findChannelByName(guild, ['bot-setup', 'guide', 'faq']);
     const guideNote = guideCh ? `Internal help channel exists: <#${guideCh.id}>.` : '';
 
-    const logEmbed = new EmbedBuilder()
+    const logEmbed = brandEmbed(new EmbedBuilder()
       .setColor(COLORS.success)
       .setTitle('🎫 Ticket Opened')
       .addFields(
@@ -594,7 +601,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
         { name: 'Channel', value: `<#${channel.id}>`, inline: true },
         { name: 'Issue', value: issueSafe || '_No description provided._', inline: false }
       )
-      .setTimestamp();
+      .setTimestamp(), guild);
     await sendLog(guild, logEmbed);
 
     // AI first-response guidance (best effort, non-blocking failure).
@@ -611,10 +618,10 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
           maxTokens: 600,
           temperature: 0.5,
         });
-        const clean = stripEveryone(answer).slice(0, 1900);
+        const clean = stripEveryone(brandText(answer, guild)).slice(0, 1900);
         if (clean) {
           await channel.send({
-            content: `🤖 **Quick AI Suggestion** ${guideNote}\n\n${clean}`,
+            content: `${ui(guild, 'robot', '🤖')} **Quick AI Suggestion** ${guideNote}\n\n${clean}`,
             allowedMentions: { parse: [] },
           });
         }
@@ -626,51 +633,189 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     return { ok: true, channel };
   }
 
+  // Builds a plain-text transcript of every message in a ticket channel.
+  async function buildTicketTranscript(guild, channel, t, closedBy, reason) {
+    const fetchedAll = [];
+    let before = null;
+    for (let page = 0; page < 25; page += 1) {
+      const batch = await channel.messages
+        .fetch({ limit: 100, ...(before ? { before } : {}) })
+        .catch(() => null);
+      if (!batch || !batch.size) break;
+      const arr = [...batch.values()];
+      fetchedAll.push(...arr);
+      const oldest = arr.reduce((a, b) => (a.createdTimestamp <= b.createdTimestamp ? a : b));
+      before = oldest.id;
+      if (batch.size < 100) break;
+    }
+    const seen = new Set();
+    const msgs = fetchedAll
+      .filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)))
+      .sort((a, b) => a.createdTimestamp - b.createdTimestamp || (a.id < b.id ? -1 : 1));
+
+    const fmtTime = (ms) => `${new Date(ms).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+    const humanize = (v) => String(v ?? '').replace(/<a?:([a-zA-Z0-9_]+):\d+>/g, ':$1:');
+    const clean = (v, max = 1500) => humanize(v).replace(/\r/g, '').slice(0, max);
+    const out = [];
+    out.push('MineBots Support — Ticket Transcript');
+    out.push('====================================');
+    out.push(`Ticket channel : #${channel.name || t.channelName || 'ticket'} (${channel.id})`);
+    out.push(`Opened by      : ${t.userTag || 'unknown'} (${t.userId})`);
+    out.push(`Opened at      : ${fmtTime(t.createdAt || Date.now())}`);
+    out.push(`Closed by      : ${closedBy.tag || closedBy.username || 'unknown'} (${closedBy.id || '0'})`);
+    out.push(`Closed at      : ${fmtTime(t.closedAt || Date.now())}`);
+    out.push(`Reason         : ${reason || t.closeReason || 'No reason provided'}`);
+    out.push(`Issue          : ${clean(t.issue || 'None', 1000)}`);
+    out.push(`Total messages : ${msgs.length}`);
+    out.push('====================================');
+    out.push('');
+    for (const m of msgs) {
+      const who = m.author ? `${m.author.tag || m.author.username} (${m.author.id})${m.author.bot ? ' [BOT]' : ''}` : 'Unknown';
+      out.push(`[${fmtTime(m.createdTimestamp)}] ${who}:`);
+      const content = clean(m.content, 2000);
+      if (content) out.push(content);
+      if (m.attachments && m.attachments.size) {
+        for (const att of m.attachments.values()) {
+          out.push(`  [attachment] ${att.name || 'file'} — ${att.url}`);
+        }
+      }
+      if (Array.isArray(m.embeds) && m.embeds.length) {
+        for (const e of m.embeds) {
+          const bits = [];
+          if (e.title) bits.push(`title: ${clean(e.title, 200)}`);
+          if (e.description) bits.push(`description: ${clean(e.description, 800)}`);
+          if (Array.isArray(e.fields) && e.fields.length) {
+            for (const f of e.fields) bits.push(`${clean(f.name, 100)}: ${clean(f.value, 400)}`);
+          }
+          if (bits.length) out.push(`  [embed] ${bits.join(' | ')}`);
+        }
+      }
+      out.push('-'.repeat(48));
+    }
+    out.push('');
+    out.push('— End of transcript • MineBots Support —');
+
+    const safeUser = sanitizeChannelName(t.userTag || 'ticket');
+    const name = `ticket-${safeUser}-${channel.id}.txt`;
+    return { text: out.join('\n'), name, count: msgs.length };
+  }
+
   async function closeTicket(guild, channel, closedBy, reason = '') {
     const t = tickets[channel.id];
     if (!t) return { ok: false, error: 'This channel is not an active ticket.' };
+    if (t.closed) return { ok: false, error: 'This ticket is already closed.' };
     t.closed = true;
     t.closedAt = Date.now();
     t.closedBy = closedBy.id;
-    t.closeReason = String(reason || '').slice(0, 500);
+    t.closeReason = stripEveryone(String(reason || '').slice(0, 500));
     writeJson(TICKETS_FILE, tickets);
 
-    const logEmbed = new EmbedBuilder()
+    // 1) Build the full transcript BEFORE doing anything destructive.
+    let built = null;
+    try {
+      built = await buildTicketTranscript(guild, channel, t, closedBy, t.closeReason);
+    } catch (err) {
+      console.warn('[ticket transcript] build failed:', err.message);
+    }
+    const makeAttachment = () =>
+      built ? new AttachmentBuilder(Buffer.from(built.text, 'utf8'), { name: built.name, description: 'MineBots ticket transcript' }) : null;
+
+    // 2) Send the closing notice in the ticket channel.
+    const endEmbed = brandEmbed(new EmbedBuilder()
+      .setColor(COLORS.danger)
+      .setTitle('🔒 Ticket Closed')
+      .setDescription(
+        `This ticket was closed by <@${closedBy.id}>${t.closeReason ? `\n**Reason:** ${t.closeReason}` : ''}.\n\n📄 The full chat transcript is being sent to <@${t.userId}> via **DM** as a text file.\nThis channel will be deleted in a few seconds. Thanks for contacting **MineBots Support** 💜`
+      )
+      .setTimestamp(), guild);
+    await channel
+      .send({ embeds: [endEmbed], allowedMentions: { parse: [] } })
+      .catch(() => {});
+
+    // 3) DM the transcript file directly to the ticket opener.
+    let dmSent = false;
+    let dmError = '';
+    if (built) {
+      let user = null;
+      try {
+        user = await client().users.fetch(t.userId);
+      } catch {}
+      if (!user) {
+        try {
+          const mem = await guild.members.fetch(t.userId);
+          user = mem?.user || null;
+        } catch {}
+      }
+      if (user) {
+        try {
+          const dmEmbed = brandEmbed(new EmbedBuilder()
+            .setColor(COLORS.brand)
+            .setTitle('🎫 MineBots Support — Ticket Closed')
+            .setDescription(
+              [
+                `Hello **${user.username}**, your support ticket has been closed.`,
+                '',
+                `**Closed by:** <@${closedBy.id}>`,
+                t.closeReason ? `**Reason:** ${t.closeReason}` : '',
+                `**Messages in transcript:** ${built.count}`,
+                '',
+                '📎 Your complete ticket conversation is attached as a text file. Keep it for your records — this ticket channel has been deleted.',
+                '',
+                'If you still need help, feel free to open a new ticket anytime. 💜',
+              ].filter(Boolean).join('\n')
+            )
+            .setFooter({ text: 'MineBots Support • Transcript attached' })
+            .setTimestamp(), guild);
+          await user.send({ embeds: [dmEmbed], files: [makeAttachment()] });
+          dmSent = true;
+        } catch (err) {
+          dmError = err.message || 'DM failed';
+          console.warn('[ticket transcript] DM failed:', dmError);
+        }
+      } else {
+        dmError = 'User not found';
+      }
+    } else {
+      dmError = 'Transcript could not be generated';
+    }
+    t.transcriptFile = built?.name || null;
+    t.transcriptMessages = built?.count || 0;
+    t.dmSent = dmSent;
+    writeJson(TICKETS_FILE, tickets);
+
+    // 4) Staff log (also carries a copy of the transcript file).
+    const logEmbed = brandEmbed(new EmbedBuilder()
       .setColor(COLORS.danger)
       .setTitle('🔒 Ticket Closed')
       .addFields(
         { name: 'Opened By', value: `<@${t.userId}> (\`${t.userTag || 'unknown'}\`)`, inline: true },
         { name: 'Closed By', value: `<@${closedBy.id}>`, inline: true },
-        { name: 'Reason', value: t.closeReason || '_No reason provided_', inline: false }
+        { name: 'Reason', value: t.closeReason || '_No reason provided_', inline: false },
+        { name: 'Transcript', value: built ? `\`${built.name}\` • ${built.count} message(s)` : '_Not available_', inline: true },
+        { name: 'DM to user', value: dmSent ? '✅ Delivered' : `⚠️ ${dmError || 'Not delivered'}`, inline: true }
       )
-      .setTimestamp();
-    await sendLog(guild, logEmbed);
+      .setTimestamp(), guild);
+    await sendLog(guild, logEmbed, built ? [makeAttachment()] : []);
 
-    const endEmbed = new EmbedBuilder()
-      .setColor(COLORS.danger)
-      .setTitle('🔒 Ticket Closed')
-      .setDescription(
-        `This ticket was closed by <@${closedBy.id}>${t.closeReason ? `\n**Reason:** ${stripEveryone(t.closeReason)}` : ''}.\n\nThanks for contacting **MineBots Support** 💜`
-      )
-      .setTimestamp();
-    await channel
-      .send({ embeds: [endEmbed], allowedMentions: { parse: [] } })
-      .catch(() => {});
-
-    // Archive the channel (keep history for staff, no new messages).
+    // 5) Delete the ticket channel (fallback: archive it if deletion fails).
+    const delayMs = Math.max(0, parseInt(process.env.TICKET_DELETE_DELAY_MS, 10) || 3500);
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    let deleted = false;
     try {
-      await channel.permissionOverwrites.edit(t.userId, { SendMessages: false });
-    } catch {}
-    try {
-      await channel.setParent(null).catch(() => {});
-      await channel.setName(`closed-${sanitizeChannelName(t.userTag || 'ticket')}`).catch(() => {});
-    } catch {}
-    await channel
-      .send({
-        content: `🔒 Archived ticket`,
-      })
-      .catch(() => {});
-    return { ok: true };
+      await channel.delete(`Ticket closed by ${closedBy.tag || closedBy.username || closedBy.id}${dmSent ? ' • transcript sent via DM' : ''}`);
+      deleted = true;
+    } catch (err) {
+      console.warn('[ticket delete] failed, archiving instead:', err.message);
+      try {
+        await channel.permissionOverwrites.edit(t.userId, { SendMessages: false });
+      } catch {}
+      try {
+        await channel.setParent(null).catch(() => {});
+        await channel.setName(`closed-${sanitizeChannelName(t.userTag || 'ticket')}`).catch(() => {});
+      } catch {}
+      await channel.send({ content: brandText('🔒 Archived ticket', guild) }).catch(() => {});
+    }
+    return { ok: true, deleted, dmSent, dmError, transcriptFile: built?.name || null, messages: built?.count || 0 };
   }
 
   // ---------------- giveaways ----------------
@@ -678,7 +823,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     writeJson(GW_FILE, giveaways);
   }
 
-  function giveawayEmbed(gw) {
+  function giveawayEmbed(gw, guild = null) {
     const ended = gw.ended;
     const entries = gw.entries || [];
     const endsTs = Math.floor(gw.endsAt / 1000);
@@ -715,15 +860,16 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       )
       .setFooter({ text: 'MineBots Giveaways • Good luck! 🍀' })
       .setTimestamp(gw.endedAt || gw.createdAt || Date.now());
-    return embed;
+    return brandEmbed(embed, guild || (client()?.guilds?.cache?.get(gw.guildId || guildId) || null));
   }
 
-  function giveawayRow(gw, disabled = false) {
+  function giveawayRow(gw, disabled = false, guild = null) {
+    const g = guild || (client()?.guilds?.cache?.get(gw.guildId || guildId) || null);
     return new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId(`mb_gw_enter:${gw.id}`)
         .setLabel(gw.ended ? 'Giveaway Ended' : 'Enter Giveaway')
-        .setEmoji('🎉')
+        .setEmoji(buttonEmoji(g, 'gift') || '🎉')
         .setStyle(ButtonStyle.Primary)
         .setDisabled(disabled || gw.ended)
     );
@@ -749,8 +895,8 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       createdAt: now,
     };
     const msg = await ch.send({
-      embeds: [giveawayEmbed(gw)],
-      components: [giveawayRow(gw)],
+      embeds: [giveawayEmbed(gw, guild)],
+      components: [giveawayRow(gw, false, guild)],
       allowedMentions: { parse: [] },
     });
     gw.messageId = msg.id;
@@ -797,7 +943,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
           const msg = await ch.messages.fetch(gw.messageId).catch(() => null);
           if (msg) {
             await msg
-              .edit({ embeds: [giveawayEmbed(gw)], components: [giveawayRow(gw, true)] })
+              .edit({ embeds: [giveawayEmbed(gw, guild)], components: [giveawayRow(gw, true, guild)] })
               .catch(() => {});
           }
         }
@@ -952,12 +1098,12 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
   }
 
   async function ownerAck(message, lines) {
-    const embed = new EmbedBuilder()
+    const embed = brandEmbed(new EmbedBuilder()
       .setColor(COLORS.brand)
       .setAuthor({ name: 'MineBots Owner Agent', iconURL: client().user?.displayAvatarURL?.() })
-      .setDescription(lines.join('\n').slice(0, 4000))
-      .setFooter({ text: 'Executed • rocksky1' })
-      .setTimestamp();
+      .setDescription(brandText(lines.join('\n'), message.guild).slice(0, 4000))
+      .setFooter({ text: 'Executed • RockSky1 (Owner)' })
+      .setTimestamp(), message.guild);
     await message
       .reply({ embeds: [embed], allowedMentions: { parse: [], repliedUser: true } })
       .catch(async () => {
@@ -997,7 +1143,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
           ? guild.channels.cache.get(action.channel_id) || (await guild.channels.fetch(action.channel_id).catch(() => null))
           : message.channel;
         if (!target || !target.isTextBased?.()) target = message.channel;
-        const content = stripEveryone(action.content || '').slice(0, 1900);
+        const content = stripEveryone(brandText(action.content || '', guild)).slice(0, 1900);
         if (!content) throw new Error('Empty message content.');
         const sent = await target.send({ content, allowedMentions: { parse: ['users'] } });
         results.push(`📨 Message sent in <#${target.id}>: ${sent.url || ''}`);
@@ -1006,7 +1152,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       case 'edit_message': {
         const { msg } = await resolveMessageForAction(action, message, guild);
         if (msg.author?.id !== client().user?.id) throw new Error('I can only edit my own messages.');
-        await msg.edit({ content: stripEveryone(action.content || '').slice(0, 1900), allowedMentions: { parse: [] } });
+        await msg.edit({ content: stripEveryone(brandText(action.content || '', guild)).slice(0, 1900), allowedMentions: { parse: [] } });
         results.push(`✏️ Edited message \`${msg.id}\`.`);
         break;
       }
@@ -1141,7 +1287,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
           await interaction.reply({ content: '⛔ Only the ticket owner or staff can close this ticket.', ephemeral: true });
           return true;
         }
-        await interaction.reply({ content: '🔒 Closing ticket…', ephemeral: true });
+        await interaction.reply({ content: brandText('🔒 Closing ticket… Transcript will be sent to your DM and this channel will be deleted.', interaction.guild), ephemeral: true });
         await closeTicket(interaction.guild, ch, interaction.user, 'Closed via button');
         return true;
       }
@@ -1173,7 +1319,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
         try {
           const ch = await client().channels.fetch(gw.channelId).catch(() => null);
           const msg = ch && gw.messageId ? await ch.messages.fetch(gw.messageId).catch(() => null) : null;
-          if (msg) await msg.edit({ embeds: [giveawayEmbed(gw)], components: [giveawayRow(gw)] });
+          if (msg) await msg.edit({ embeds: [giveawayEmbed(gw, interaction.guild)], components: [giveawayRow(gw, false, interaction.guild)] });
         } catch {}
         return true;
       }
@@ -1245,7 +1391,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
         return true;
       }
       const reason = interaction.options.getString('reason') || '';
-      await interaction.reply({ content: '🔒 Closing ticket…', ephemeral: true });
+      await interaction.reply({ content: brandText('🔒 Closing ticket… Transcript will be sent to your DM and this channel will be deleted.', interaction.guild), ephemeral: true });
       await closeTicket(interaction.guild, ch, interaction.user, reason);
       return true;
     }
@@ -1377,6 +1523,9 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       closed: Boolean(t.closed),
       closedAt: t.closedAt || null,
       issue: String(t.issue || '').slice(0, 160),
+      transcriptFile: t.transcriptFile || null,
+      transcriptMessages: t.transcriptMessages || 0,
+      transcriptDmSent: Boolean(t.dmSent),
     });
     return {
       open: all.filter(([, t]) => !t.closed).map(slim),

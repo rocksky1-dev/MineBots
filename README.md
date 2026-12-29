@@ -5,9 +5,10 @@ Discord.js v14 all-in-one bot that replaces every other bot on the server:
 - **MineBots SaaS control** — payments, plans, coupons, users, nodes, role sync (`/mb-*`)
 - **Full server moderation** — clear, timeout, kick, ban, lock, unlock, announce
 - **NVIDIA AI** (OpenAI SDK → NVIDIA NIM) — `/ai`, mention/reply chat, AI moderation, ticket assistant, admin insights
-- **Owner Agent** — owner `rocksky1` can just ping the bot in natural language: *"delete this"*, *"send a launch announcement"*, *"start a giveaway for Nitro 30 min"*, *"ticket panel bhej do"*
-- **Ticket system** — professional panel with Support button → modal → private ticket channel, staff ping, claim/close, transcript log
+- **Owner Agent (full access)** — maker/owner **RockSky1** (`rocksky1`, ID `1306545074880118866`) can instruct the bot in plain English/Hinglish from chat or DMs: *"delete this"*, *"sabko DM bhej do"*, *"send a launch announcement"*, *"start a giveaway for Nitro 30 min"*, *"ticket panel bhej do"* — every one of the 133 tools is available to the owner
+- **Ticket system** — professional panel with Support button → modal → private ticket channel, staff ping, claim/close; on close the full chat transcript is DM'd to the ticket opener as a `.txt` file and the channel is deleted
 - **Giveaways** — button entry, timed winners, reroll, persistent state
+- **Custom server emojis everywhere** — all bot output uses the server's animated custom emojis (no plain unicode emojis)
 
 ## Deploy to Render
 
@@ -45,6 +46,16 @@ Mention/reply auto-chat, AI moderation and ticket auto-support read normal messa
 
 If the intent is not enabled, the bot does **not** crash: it logs a warning and runs in safe mode with all slash commands (`/ai`, `/mb-*`, `/plans`, `/ping`, moderation) working. You can check the live state at the service URL: `"messageFeaturesEnabled": true` means message features are active.
 
+### Enable Server Members Intent (welcome flow, member list, mass DMs)
+
+The welcome flow (auto-role + welcome channel + welcome DM with the personalized GIF) and member-based tools need Discord's privileged **Server Members Intent**:
+
+1. Open <https://discord.com/developers/applications/1587046365978951774/bot>.
+2. Under **Privileged Gateway Intents**, turn **Server Members Intent** ON and save.
+3. Redeploy / restart the Render service.
+
+The bot tries both privileged intents independently at startup and logs the active mode (e.g. `Gateway intents active: messages+members`). `/health` reports `"messageFeaturesEnabled"` and `"memberFeaturesEnabled"`.
+
 After deploy, open the Render **Logs** tab and look for:
 
 ```text
@@ -72,13 +83,13 @@ All AI calls use the official `openai` SDK pointed at NVIDIA NIM (`https://integ
 - **Ticket / Support assistant** — in ticket channels under the **SUPPORT** category (e.g. `#open-ticket` or dynamic `ticket-*` channels), non-staff messages get an automatic support reply with troubleshooting steps. Staff can still talk normally; they get a reply only when they mention the bot. Add extra channels/categories with `AI_SUPPORT_CHANNEL_IDS` (comma-separated IDs). The assistant escalates refunds/account changes to human staff.
 - **`/mb-ai question`** — admin-only, read-only AI helper for live SaaS data. It fetches `/api/admin/overview` + `/api/admin/coupons`, sends a compact snapshot to the model, and answers questions like "pending payments summary" or "kaunse users ka plan expire ho raha hai?". It cannot approve/grant/revoke anything.
 
-### AI Agent — 132 executable tools
+### AI Agent — 133 executable tools
 
-`/ai` automatically switches into **Agent Mode** for the server owner, SaaS admins (`/access`) and staff (Manage Channels / Administrator / staff roles). The agent can execute **132 real tools** (discord.js + MineBots backend) and reply with a clean human-friendly answer plus a **Tools Executed** field — raw tool JSON is never shown.
+`/ai` automatically switches into **Agent Mode** for the server owner, SaaS admins (`/access`) and staff (Manage Channels / Administrator / staff roles). The agent can execute **133 real tools** (discord.js + MineBots backend) and reply with a clean human-friendly answer plus a **Tools Executed** field — raw tool JSON is never shown.
 
-- **`/tools`** — view the tool catalog available to your access level (`👑 Owner` = all 132, `🛡️ Admin` = 111, `🛠️ Staff` = 103 read/moderation/discord tools, `👤 Member` = normal AI chat only).
+- **`/tools`** — view the tool catalog available to your access level (`👑 Owner` = all 133, `🛡️ Admin` = 124, `🛠️ Staff` = 103 read/moderation/discord tools, `👤 Member` = normal AI chat only, tools are not exposed to members).
 - **Server & info (21)** — `server_info`, `server_icon`, `server_owner`, `server_boosters`, `server_emojis`, `server_stickers`, `server_invites`, `server_bans`, `server_audit_log`, `server_voice_states`, `list_members`, `member_info`, `member_avatar`, `member_permissions`, `members_with_role`, `list_roles`, `role_info`, `list_channels`, `channel_info`, `find_messages`, `list_webhooks`.
-- **Moderation & Discord management (59)** — `timeout_user`, `untimeout_user`, `kick_user`, `ban_user`, `unban_user`, `softban_user`, `warn_user`, `get_warnings`, `clear_warnings`, `delete_warning`, `all_warnings`, `add_note`, `get_notes`, `clear_notes`, `delete_message`, `clear_messages`, `purge_user_messages`, `edit_message`, `add_reaction`, `pin_message`, `unpin_message`, `send_message`, `announce`, `dm_user`, `dm_user_embed`, `mass_dm_role` (owner), channel lock/unlock/slowmode/nsfw/topic/create/delete/rename/move/clone/category/permissions, role add/remove/create/delete/edit/move/add-to-all/sync, nickname tools, invites, custom emojis (+ `upload_emojis`), `test_welcome`, `mod_alert`, thread create/archive/lock/list.
+- **Moderation & Discord management (60)** — `timeout_user`, `untimeout_user`, `kick_user`, `ban_user`, `unban_user`, `softban_user`, `warn_user`, `get_warnings`, `clear_warnings`, `delete_warning`, `all_warnings`, `add_note`, `get_notes`, `clear_notes`, `delete_message`, `clear_messages`, `purge_user_messages`, `edit_message`, `add_reaction`, `pin_message`, `unpin_message`, `send_message`, `announce`, `dm_user`, `dm_user_embed`, `mass_dm_role` (owner), `mass_dm_all` (owner — DM every human member, optional role filter, 200 per run, 500 ms delay), channel lock/unlock/slowmode/nsfw/topic/create/delete/rename/move/clone/category/permissions, role add/remove/create/delete/edit/move/add-to-all/sync, nickname tools, invites, custom emojis (+ `upload_emojis`), `test_welcome`, `mod_alert`, thread create/archive/lock/list.
 - **Voice & events (7)** — move/disconnect/mute/deafen members in voice, create/list/cancel scheduled events.
 - **Tickets, giveaways & status (9)** — `create_giveaway`, `end_giveaway`, `reroll_giveaway`, `list_giveaways`, `post_ticket_panel`, `list_tickets`, `close_ticket`, `refresh_server_status`, `get_server_status`.
 - **MineBots SaaS backend (24, admin/owner)** — `mb_health`, `mb_overview`, `mb_stats`, `mb_list_users`, `mb_find_user`, `mb_list_payments`, `mb_pending_payments`, `mb_approve_payment`, `mb_reject_payment`, `mb_revenue_summary`, `mb_grant_plan`, `mb_revoke_plan`, `mb_list_keys`, `mb_create_key`, `mb_list_coupons`, `mb_create_coupon`, `mb_delete_coupon`, `mb_node_status`, `mb_list_bots`, `mb_start_bot`, `mb_stop_bot`, `mb_restart_bot`, plus owner-only `mb_api_get` / `mb_api_post`.
@@ -86,18 +97,28 @@ All AI calls use the official `openai` SDK pointed at NVIDIA NIM (`https://integ
 
 Owner-only tools (destructive: delete channel/role, move role, bulk role assign, mass DM, channel permission overwrites, raw API) are marked `ownerOnly`; SaaS tools are `adminOnly`. The agent loop supports up to 6 steps × 8 parallel tool calls per step, parses multiple JSON tool calls per model reply with a brace-balanced scanner, strips all tool JSON from the final answer, and falls back to a clean action summary if the model returns nothing usable.
 
-### Owner Agent (rocksky1 only)
+### Owner / Maker — RockSky1 (full access)
 
-When the owner (`OWNER_IDS` / server owner / `rocksky1`) mentions the bot, replies to it, or replies to any message with the bot mentioned, the AI turns the natural-language instruction into real server actions and executes them without confirmation:
+The bot knows its maker: **RockSky1** — Discord username `rocksky1`, Discord user ID `1306545074880118866` (always included in `OWNER_IDS` even if the env var is missing). RockSky1 built and owns MineBots; the AI facts, chat rules and agent prompts all recognize him as creator/owner and obey his instructions. A plain chat ask about *"who made you / tumhe kisne banaya"* answers RockSky1.
 
-- **Delete** — reply to any message with *"delete this"* / *"ye message delete kar do"* (also has an instant non-AI fast path)
-- **Send** — *"send a Diwali sale announcement in #announcements"* / *"kuch accha sa motivational message bhej do"* → AI writes a professional, emoji-rich, Markdown-formatted message and sends it
-- **Purge** — *"purge 20 messages"*
-- **Punish** — *"timeout @user 10m spamming"*, *"kick @user"*, *"ban @user"*
-- **Giveaway** — *"start giveaway for Nike shoes, 2 winners, 30 min"*
-- **Ticket panel** — *"ticket panel bhej do"*
+The owner can control everything in natural language from **any server channel or by DMing the bot**:
 
-Only the owner can use the agent. It replies with an embed confirmation showing exactly what was executed. Requires `ENABLE_MESSAGE_CONTENT` + Message Content Intent.
+- **Full 133-tool agent in chat** — the owner's instruction goes straight to the full agent (not just the small fast-action list), so *"sabko DM bhej do"*, *"mass dm all members …"*, *"close ticket #ticket-x"*, *"lock #general"*, *"approve pending payments"*, *"grant pro to user@mail.com"*, *"upload emojis"* all work as a normal message. It replies with an embed, the clean answer, and a **Tools Executed** field.
+- **Triggers** — mentioning the bot, replying to it/any message, the keyword (`MineBot`), a message in an `ai` / `bot` / `owner` / `commands` / `staff` channel, or any command-like sentence (send, DM, bhej do, delete, banao, lock, giveaway, ticket, approve, grant, …). Owner DMs always go to the agent.
+- **Fast owner pipeline** — reply-based instructions (*"delete this"*, *"purge 20"*, *"send …"*, *"start giveaway …"*, *"ticket panel bhej do"*) first run through the lightweight owner-action planner; if the ask needs any other capability it falls back to the full agent.
+- **Examples** — *"sabko DM bhej do: kal server maintenance hai"*, *"delete this"* (reply), *"send a Diwali sale announcement in #announcements"*, *"purge 20 messages"*, *"timeout @user 10m spamming"*, *"start giveaway for Nike shoes, 2 winners, 30 min"*, *"ticket panel bhej do"*.
+- Only the owner can use owner-only tools (destructive actions, `mass_dm_all`, `mass_dm_role`, raw API). Requires `ENABLE_MESSAGE_CONTENT` + Message Content Intent.
+
+### Website link answers
+
+The AI facts (`ai.js`) contain the official links: website/dashboard **https://minebots-web.vercel.app**, plans **https://minebots-web.vercel.app/plans**, backend **https://minebots.onrender.com**. When a user asks for the website / web link / site / dashboard (English or Hinglish, e.g. *"web link do"*), the reply gives the website link and never a Discord invite link. A safety net (`fixLinks` in `ai.js`) strips stray `discord.gg` / `discord.com/invite` links from those answers and appends the website + plans links if the model forgot them. Discord invites are only returned when the user explicitly asks for a Discord invite.
+
+### Custom server emojis (no unicode emojis)
+
+- `emojis.js` holds the catalog of the server's 25 custom emojis (animated `mb_a_*` + `mb_boost`/`mb_check`/`mb_coin`/`mb_crown`/`mb_diamond`/`mb_fire`/`mb_logo`/`mb_online`, and static `mb_bot`/`mb_key`/`mb_offline`/`mb_pickaxe`/`mb_server`/`mb_shield`/`mb_sword`), looked up from the live guild cache first and the built-in IDs second.
+- `brandText` maps common unicode emojis (`✅ ❌ 🔥 👑 ⚡ 💎 ❤️ ✨ 🛡️ ⚠️ 🎫 🚀 🌐 🎉 …`) to the matching server custom emoji and strips any remaining plain unicode emoji, so bot output contains **only server custom emojis** (or no emoji). Decorative symbols like `→ • ◆` are untouched.
+- Branding is applied centrally at the REST layer (`installBranding(client)` wraps `client.rest.request`), so every send/edit/interaction payload — content, embeds (title/description/fields/footer/author), buttons/select options — is branded automatically, with Discord length limits respected (custom emoji tags are never cut in half). Helper calls (`brandText`, `brandEmbed`, `brandPayload`) are also used directly at key points.
+- The `emojis/` folder contains the bundled PNG/GIF files; `/emojis add` (or the AI tool `upload_emojis`) uploads them to the server.
 
 ### Welcome flow (personalized GIF)
 
@@ -112,8 +133,14 @@ Only the owner can use the agent. It replies with an embed confirmation showing 
 - Clicking **🎫 Open Support Ticket** opens a modal (Subject + Describe your issue).
 - Submitting creates a private channel `ticket-username` under the SUPPORT category, visible only to the user and staff roles.
 - The bot posts **"🎫 How Can I Help You?"** with the user's issue, pings staff, adds **Claim Ticket** and **Close Ticket** buttons, and posts a quick AI suggestion.
-- Non-staff replies in ticket channels get further AI support replies. Staff can claim; opener or staff can close. Closed tickets are renamed `closed-*`, locked, and logged in `#ticket-logs`.
-- `/close [reason]` closes the current ticket.
+- Non-staff replies in ticket channels get further AI support replies. Staff can claim; opener or staff can close.
+- **Closing a ticket** (Close Ticket button, `/close [reason]`, or the AI tool `close_ticket`) — all close paths use the same flow:
+  1. Fetch the full ticket history (up to 2,500 messages, oldest → newest) and build a plain-text transcript (`ticket-<user>-<channelId>.txt`) with ticket metadata (opener, timestamps, closed by, reason, issue), every message's author/ID/timestamp/content, attachment links and embed summaries.
+  2. Post a short closing notice in the channel.
+  3. DM the transcript file **directly to the ticket opener** with a closing embed (closed by, reason, message count).
+  4. Post a closing log with a copy of the transcript to `#ticket-logs` (shows whether the DM was delivered).
+  5. Delete the ticket channel after a short delay (`TICKET_DELETE_DELAY_MS`, default 3500 ms). If deletion fails, the channel is archived instead (`closed-…`, opener cannot send).
+  Ticket state (`transcriptFile`, `transcriptMessages`, `dmSent`) is stored in `data/tickets.json`.
 
 ### Giveaways
 
