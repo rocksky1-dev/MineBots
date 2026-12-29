@@ -38,6 +38,8 @@ const {
   ChannelType,
   AttachmentBuilder,
   ActivityType,
+  GuildScheduledEventPrivacyLevel,
+  GuildScheduledEventEntityType,
 } = require('discord.js');
 const {
   chatCompletion,
@@ -45,24 +47,49 @@ const {
   buildAdminMessages,
   classifyMessage,
   splitMessage,
+  fixLinks,
 } = require('./ai.js');
 const { createExtras } = require('./extras.js');
+const { createMusicPlayer, buildMusicCommands } = require('./music.js');
+const music = createMusicPlayer({
+  aiSpeakFn: async (prompt, userName) => {
+    if (!AI_ENABLED) return 'MineBots AI is not configured yet.';
+    return aiChat({
+      messages: [
+        { role: 'system', content: 'You are MineBots Voice Assistant. Answer briefly in 1-2 short natural sentences suitable to be spoken aloud (no markdown, no links).' },
+        { role: 'user', content: `${userName}: ${prompt}` },
+      ],
+      maxTokens: 120,
+      timeoutMs: 20000,
+    });
+  },
+});
+const { buildWelcomeAttachment } = require('./welcome_gif.js');
 const { createAgentTools } = require('./agent_tools.js');
+const roleSync = require('./role_sync.js');
+const { brandText, brandEmbed, ui, buttonEmoji, emojiPromptList, installBranding } = require('./emojis.js');
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID || '1478234346229075978';
 const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '';
-const MEMBER_ROLE_ID = process.env.MEMBER_ROLE_ID || '';
-const MEMBER_ROLE_NAME = process.env.MEMBER_ROLE_NAME || 'Member';
+const MEMBER_ROLE_ID = process.env.MEMBER_ROLE_ID || roleSync.DEFAULT_MEMBER_ROLE_ID;
+const MEMBER_ROLE_NAME = process.env.MEMBER_ROLE_NAME || roleSync.DEFAULT_MEMBER_ROLE_NAME;
 const WELCOME_GIF_PATH = path.join(__dirname, 'welcome.gif');
 const BOT_BANNER_PATH = path.join(__dirname, 'bot-banner.png');
 const API_URL = (process.env.MINEBOTS_API_URL || 'https://minebots.onrender.com').replace(/\/+$/, '');
 const ADMIN_EMAIL = process.env.MINEBOTS_ADMIN_EMAIL || '';
 const ADMIN_PASSWORD = process.env.MINEBOTS_ADMIN_PASSWORD || '';
-const OWNER_IDS = (process.env.OWNER_IDS || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+// RockSky1 (the maker) is always recognized as owner, even if OWNER_IDS is not set on the host.
+const MAKER_ID = '1306545074880118866';
+const OWNER_IDS = Array.from(
+  new Set([
+    ...(process.env.OWNER_IDS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    MAKER_ID,
+  ])
+);
 const OWNER_USERNAMES = ['rocksky1'];
 
 // --- AI (NVIDIA NIM) config ---
@@ -80,6 +107,7 @@ const AI_ENABLED = Boolean(NVIDIA_API_KEY) && envFlag('AI_ENABLED', true);
 const AI_CHAT_ENABLED = AI_ENABLED && envFlag('AI_CHAT_ENABLED', true);
 const AI_MODERATION_ENABLED = AI_ENABLED && envFlag('AI_MODERATION_ENABLED', true);
 const ENABLE_MESSAGE_CONTENT = envFlag('ENABLE_MESSAGE_CONTENT', true);
+const ENABLE_MEMBERS_INTENT = envFlag('ENABLE_MEMBERS_INTENT', true);
 const AI_MEMORY_LIMIT = 16;
 const AI_COOLDOWN_MS = parseInt(process.env.AI_COOLDOWN_MS, 10) || 3000;
 // Any normal user message containing one of these keywords (case-insensitive) triggers AI chat,
@@ -97,6 +125,7 @@ const AI_SUPPORT_CHANNEL_IDS = new Set(parseIdList(process.env.AI_SUPPORT_CHANNE
 const AI_MOD_LOG_CHANNEL_ID = (process.env.AI_MOD_LOG_CHANNEL_ID || '').trim();
 
 let messageFeaturesEnabled = false;
+let memberFeaturesEnabled = false;
 
 // Render Free Web Service /health keep-alive server
 http
@@ -112,6 +141,7 @@ http
         aiChatEnabled: AI_CHAT_ENABLED,
         aiModerationEnabled: AI_MODERATION_ENABLED,
         messageFeaturesEnabled,
+        memberFeaturesEnabled,
         aiKeywords: AI_KEYWORDS,
       })
     );
@@ -146,12 +176,7 @@ if (!DISCORD_TOKEN) {
   process.exit(1);
 }
 
-const PLAN_ROLE_NAMES = {
-  permanent: '✦・𝑷𝒆𝒓𝒎𝒂𝒏𝒆𝒏𝒕',
-  ultimate: '💎・𝑼𝒍𝒕𝒊𝒎𝒂𝒕𝒆',
-  pro: '◈・𝗣𝗿𝗼',
-  starter: '◆・𝗦𝘁𝗮𝗿𝘁𝗲𝗿',
-};
+const PLAN_ROLE_NAMES = roleSync.PLAN_ROLE_NAMES;
 
 let cachedToken = null;
 
@@ -196,11 +221,16 @@ async function apiRequest(endpoint, options = {}, retried = false) {
   return data;
 }
 
-function isOwner(interaction) {
-  if (OWNER_IDS.length > 0 && OWNER_IDS.includes(interaction.user.id)) return true;
-  if (interaction.guild?.ownerId === interaction.user.id) return true;
-  if (OWNER_USERNAMES.includes((interaction.user.username || '').toLowerCase())) return true;
+function isOwnerUser(user, guild) {
+  if (!user) return false;
+  if (OWNER_IDS.length > 0 && OWNER_IDS.includes(user.id)) return true;
+  if (guild?.ownerId === user.id) return true;
+  if (OWNER_USERNAMES.includes((user.username || '').toLowerCase())) return true;
   return false;
+}
+
+function isOwner(interaction) {
+  return isOwnerUser(interaction.user, interaction.guild);
 }
 
 function isSaaSAdmin(interaction) {
@@ -528,19 +558,20 @@ function queueModeration(message, member) {
 
 function buildCommands() {
   return [
+    ...buildMusicCommands(),
     // Public
     new SlashCommandBuilder().setName('ping').setDescription('Check Discord bot & MineBots backend latency'),
     new SlashCommandBuilder().setName('plans').setDescription('View MineBots plans, pricing & dashboard links'),
     new SlashCommandBuilder().setName('status').setDescription('Show live MineBots backend & Discord server status'),
     new SlashCommandBuilder()
       .setName('link')
-      .setDescription('Link your MineBots account using your code (e.g. MB-0SG5)')
+      .setDescription('Link your MineBots account (auto-syncs Member + plan role)')
       .addStringOption((o) =>
         o.setName('code').setDescription('Code from your MineBots Profile (e.g. MB-0SG5)').setRequired(true)
       ),
     new SlashCommandBuilder()
       .setName('sync-roles')
-      .setDescription('[Admin] Give the Member role to all existing server members'),
+      .setDescription('[Admin] Give the Member role to all members (creates it if missing)'),
     new SlashCommandBuilder()
       .setName('test-welcome')
       .setDescription('[Admin] Preview the welcome channel ping, GIF & DM message'),
@@ -567,12 +598,16 @@ function buildCommands() {
       .addBooleanOption((o) => o.setName('private').setDescription('Only show the answer to you')),
 
     new SlashCommandBuilder()
+      .setName('tools')
+      .setDescription('View the MineBots AI Agent tool catalog & your access level'),
+
+    new SlashCommandBuilder()
       .setName('ticket-panel')
       .setDescription('[Admin] Post or refresh the Support ticket panel with button'),
 
     new SlashCommandBuilder()
       .setName('close')
-      .setDescription('Close this support ticket channel')
+      .setDescription('Close this ticket: DM the transcript file to the opener, then delete the channel')
       .addStringOption((o) => o.setName('reason').setDescription('Reason for closing').setMaxLength(300)),
 
     new SlashCommandBuilder()
@@ -786,27 +821,53 @@ const extras = createExtras({
 
 let client;
 
-const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMembers];
-const MESSAGE_INTENTS = ENABLE_MESSAGE_CONTENT
-  ? [...BASE_INTENTS, GatewayIntentBits.MessageContent]
-  : BASE_INTENTS;
+// Recommended base intents (both non-privileged).
+const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildVoiceStates];
+// Build intent sets to try at login. Message Content and Server Members are
+// independent privileged intents — if one is disabled in the Developer Portal
+// the bot still starts and keeps every feature the enabled intents allow.
+function intentCandidates() {
+  const g = GatewayIntentBits;
+  const base = [...BASE_INTENTS];
+  const withMsg = (arr) => (ENABLE_MESSAGE_CONTENT ? [...arr, g.MessageContent] : arr);
+  const withMem = (arr) => (ENABLE_MEMBERS_INTENT ? [...arr, g.GuildMembers] : arr);
+  const list = [
+    { label: 'full', intents: withMsg(withMem(base)), message: ENABLE_MESSAGE_CONTENT, members: ENABLE_MEMBERS_INTENT },
+    { label: 'messages-only', intents: withMsg(base), message: ENABLE_MESSAGE_CONTENT, members: false },
+    { label: 'members-only', intents: withMem(base), message: false, members: ENABLE_MEMBERS_INTENT },
+    { label: 'base', intents: base, message: false, members: false },
+  ];
+  const seen = new Set();
+  return list.filter((c) => {
+    const key = [...new Set(c.intents)].sort().join(',');
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
-function makeWelcomeAttachment() {
+function makeWelcomeAttachment(member) {
+  // Personalized GIF: member's name is rendered into the blank box of the banner.
+  try {
+    const att = buildWelcomeAttachment(member);
+    if (att && att.buffer) return new AttachmentBuilder(att.buffer, { name: att.name || 'welcome.gif' });
+  } catch (err) {
+    console.warn('[WelcomeGIF] falling back to static welcome.gif:', err.message);
+  }
   if (fs.existsSync(WELCOME_GIF_PATH)) {
     return new AttachmentBuilder(WELCOME_GIF_PATH, { name: 'welcome.gif' });
   }
   return null;
 }
 
+// Member role matching handles stylised Unicode names (math bold, small-caps,
+// decorations) via role_sync.js (NFKC + transliteration + compact keys).
 async function findMemberRole(guild) {
-  const roles = await guild.roles.fetch();
-  if (MEMBER_ROLE_ID && roles.has(MEMBER_ROLE_ID)) return roles.get(MEMBER_ROLE_ID);
-  const target = MEMBER_ROLE_NAME.toLowerCase();
-  return (
-    roles.find((r) => r && !r.managed && r.name.toLowerCase() === target) ||
-    roles.find((r) => r && !r.managed && r.name.toLowerCase().includes(target)) ||
-    null
-  );
+  return roleSync.findMemberRole(guild, { id: MEMBER_ROLE_ID, name: MEMBER_ROLE_NAME });
+}
+
+async function ensureMemberRole(guild) {
+  return roleSync.ensureMemberRole(guild, { id: MEMBER_ROLE_ID, name: MEMBER_ROLE_NAME });
 }
 
 async function findWelcomeChannel(guild) {
@@ -815,40 +876,16 @@ async function findWelcomeChannel(guild) {
     const ch = channels.get(WELCOME_CHANNEL_ID);
     if (ch && ch.isTextBased()) return ch;
   }
+  const text = [...channels.values()].filter((c) => c && c.isTextBased() && c.name);
   return (
-    channels.find((c) => c && c.isTextBased() && c.name && c.name.toLowerCase().includes('welcome')) ||
-    channels.find((c) => c && c.isTextBased() && c.name && c.name.toLowerCase().includes('join')) ||
+    text.find((c) => normalizeName(c.name).includes('welcome')) ||
+    text.find((c) => normalizeName(c.name).includes('join')) ||
     null
   );
 }
 
 async function syncAllMembersRole(guild) {
-  const role = await findMemberRole(guild);
-  if (!role) return { ok: false, error: `Role "${MEMBER_ROLE_NAME}" not found.` };
-  if (!role.editable) return { ok: false, error: `Move the bot role above "${role.name}" in Server Settings.` };
-  let members;
-  try {
-    members = await guild.members.fetch();
-  } catch (err) {
-    return { ok: false, error: `Enable "Server Members Intent" in Discord Developer Portal (${err.message}).` };
-  }
-  let assigned = 0;
-  let skipped = 0;
-  let failed = 0;
-  for (const m of members.values()) {
-    if (m.user.bot || m.roles.cache.has(role.id)) {
-      skipped += 1;
-      continue;
-    }
-    try {
-      await m.roles.add(role, 'MineBots AutoRole sync');
-      assigned += 1;
-      await new Promise((r) => setTimeout(r, 180));
-    } catch {
-      failed += 1;
-    }
-  }
-  return { ok: true, roleName: role.name, total: members.size, assigned, skipped, failed };
+  return roleSync.syncAllMembersRole(guild, { id: MEMBER_ROLE_ID, name: MEMBER_ROLE_NAME });
 }
 
 function buildWelcomeEmbed(member, isDm = false) {
@@ -879,15 +916,15 @@ function buildWelcomeEmbed(member, isDm = false) {
 
   const emb = new EmbedBuilder()
     .setColor(0x1677ff)
-    .setTitle(isDm ? '✨ WELCOME TO MINEBOTS ✨' : '✦ NEW MEMBER ARRIVED ✦')
-    .setDescription(desc)
+    .setTitle(isDm ? `${ui(member.guild, 'logo', '✨')} WELCOME TO MINEBOTS ${ui(member.guild, 'spark', '✨')}` : `${ui(member.guild, 'fire', '🔥')} NEW MEMBER ARRIVED ${ui(member.guild, 'spark', '✨')}`)
+    .setDescription(brandText(desc, member.guild))
     .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
     .setFooter({ text: 'MineBots • Make Aternos 24/7' })
     .setTimestamp();
   if (fs.existsSync(WELCOME_GIF_PATH)) {
     emb.setImage('attachment://welcome.gif');
   }
-  return emb;
+  return brandEmbed(emb, member.guild);
 }
 
 async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {}) {
@@ -897,9 +934,9 @@ async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {
     try {
       const ch = await findWelcomeChannel(member.guild);
       if (ch) {
-        const file = makeWelcomeAttachment();
+        const file = makeWelcomeAttachment(member);
         await ch.send({
-          content: `✨ **Welcome <@${member.id}>!** 🎉`,
+          content: brandText(`✨ **Welcome <@${member.id}>!** 🎉`, member.guild),
           embeds: [buildWelcomeEmbed(member, false)],
           files: file ? [file] : [],
         });
@@ -914,9 +951,9 @@ async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {
   }
   if (sendDm && !member.user.bot) {
     try {
-      const file = makeWelcomeAttachment();
+      const file = makeWelcomeAttachment(member);
       await member.send({
-        content: `🚀 **Welcome to MineBots, ${member.user.username}!**`,
+        content: brandText(`🚀 **Welcome to MineBots, ${member.user.username}!**`, member.guild),
         embeds: [buildWelcomeEmbed(member, true)],
         files: file ? [file] : [],
       });
@@ -930,9 +967,14 @@ async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {
 
 async function onGuildMemberAdd(member) {
   if (!member || member.user.bot) return;
-  // 1. Auto-assign Member role
+  // 1. Auto-assign Member role (creates the role automatically if missing)
   try {
-    const role = await findMemberRole(member.guild);
+    let role = await findMemberRole(member.guild);
+    if (!role) {
+      const ensured = await ensureMemberRole(member.guild);
+      role = ensured.role;
+      if (ensured.created && role) console.log(`✦ Auto-created Member role "${role.name}" (${role.id})`);
+    }
     if (role && role.editable && !member.roles.cache.has(role.id)) {
       await member.roles.add(role, 'MineBots AutoRole on join');
       console.log(`✦ AutoRole "${role.name}" assigned to ${member.user.tag || member.user.username}`);
@@ -1021,22 +1063,220 @@ const agentTools = createAgentTools({
   findWelcomeChannel,
   syncAllMembersRole,
   sendWelcomeFlow,
+  roleSync,
   getModLogChannel,
+  getExtras: () => extras,
   emojisDir: path.join(__dirname, 'emojis'),
+  dataDir: path.join(__dirname, 'data'),
   fs,
   path,
   EmbedBuilder,
   PermissionFlagsBits,
   ChannelType,
+  GuildScheduledEventPrivacyLevel,
+  GuildScheduledEventEntityType,
 });
 
+// ---------- AI tool-call parsing (robust, handles multiple JSON objects per reply) ----------
+// Scans text and returns every balanced top-level {...} JSON object (string/escape aware).
+function extractJsonObjects(text) {
+  const src = String(text || '');
+  const out = [];
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] !== '{') { i += 1; continue; }
+    let depth = 0; let inStr = false; let esc = false; let end = -1;
+    for (let j = i; j < src.length; j += 1) {
+      const c = src[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') inStr = true;
+      else if (c === '{') depth += 1;
+      else if (c === '}') {
+        depth -= 1;
+        if (depth === 0) { end = j; break; }
+      }
+    }
+    if (end === -1) break;
+    const chunk = src.slice(i, end + 1);
+    try {
+      const obj = JSON.parse(chunk);
+      if (obj && typeof obj === 'object') out.push(obj);
+      i = end + 1;
+    } catch {
+      i += 1; // not valid JSON from this brace; keep scanning from next char
+    }
+  }
+  return out;
+}
+
+function normalizeToolArgs(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try {
+      const p = JSON.parse(raw);
+      return p && typeof p === 'object' ? p : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+// Accepts {"tool":"x","args":{...}} | {"name":"x","arguments":{...}} | {"tool_calls":[...]} | {"calls":[...]}
+function extractToolCalls(text) {
+  const calls = [];
+  for (const obj of extractJsonObjects(text)) {
+    if (typeof obj.tool === 'string' && obj.tool.trim()) {
+      calls.push({ tool: obj.tool.trim(), args: normalizeToolArgs(obj.args ?? obj.arguments ?? obj.parameters) });
+    } else if (typeof obj.name === 'string' && (obj.args !== undefined || obj.arguments !== undefined) && obj.name.trim()) {
+      calls.push({ tool: obj.name.trim(), args: normalizeToolArgs(obj.args ?? obj.arguments) });
+    }
+    const list = Array.isArray(obj.tool_calls) ? obj.tool_calls : Array.isArray(obj.calls) ? obj.calls : null;
+    if (list) {
+      for (const c of list) {
+        if (!c || typeof c !== 'object') continue;
+        const name = c.tool || c.name || c.function?.name || c.tool_name;
+        if (typeof name === 'string' && name.trim()) {
+          calls.push({ tool: name.trim(), args: normalizeToolArgs(c.args ?? c.arguments ?? c.parameters ?? c.function?.arguments ?? c.input) });
+        }
+      }
+    }
+  }
+  return calls;
+}
+
+// Remove tool-call JSON objects (and empty code fences) from a model reply so users never see raw JSON.
+function stripToolJson(text) {
+  let s = String(text || '');
+  for (let guard = 0; guard < 20; guard += 1) {
+    let removed = false;
+    let i = s.indexOf('{');
+    while (i !== -1) {
+      let depth = 0; let inStr = false; let esc = false; let end = -1;
+      for (let j = i; j < s.length; j += 1) {
+        const c = s[j];
+        if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+        if (c === '"') inStr = true;
+        else if (c === '{') depth += 1;
+        else if (c === '}') { depth -= 1; if (depth === 0) { end = j; break; } }
+      }
+      if (end === -1) break;
+      try {
+        const parsed = JSON.parse(s.slice(i, end + 1));
+        if (parsed && typeof parsed === 'object' && (typeof parsed.tool === 'string' || Array.isArray(parsed.tool_calls) || Array.isArray(parsed.calls))) {
+          s = s.slice(0, i) + s.slice(end + 1);
+          removed = true;
+          break;
+        }
+      } catch {}
+      i = s.indexOf('{', i + 1);
+    }
+    if (!removed) break;
+  }
+  return s
+    .replace(/```(?:json|JSON)?\s*```/g, '')
+    .replace(/^\s*```(?:json|JSON)?\s*/m, '')
+    .replace(/\s*```\s*$/m, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function oneLine(value, max = 110) {
+  const s = String(value === undefined || value === null ? '' : value).replace(/\s+/g, ' ').replace(/`/g, "'").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+// Human-friendly one-line summary of a tool result for the embed's "Tools Executed" field.
+function describeActionResult(name, result) {
+  if (result && result.ok === false) return oneLine(result.error || 'failed');
+  if (result && typeof result.summary === 'string' && result.summary.trim()) return oneLine(result.summary);
+  if (!result || typeof result !== 'object') return '';
+  const parts = [];
+  for (const [k, v] of Object.entries(result)) {
+    if (k === 'ok' || k === 'summary') continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') parts.push(`${k}=${v}`);
+    else if (Array.isArray(v)) parts.push(`${k}×${v.length}`);
+    if (parts.length >= 3) break;
+  }
+  return oneLine(parts.join(' • '), 110);
+}
+
+function compactToolResult(result, max = 2200) {
+  let s;
+  try { s = JSON.stringify(result); } catch { s = String(result); }
+  if (s === undefined) s = '{}';
+  return s.length > max ? `${s.slice(0, max)}…(truncated)` : s;
+}
+
+function buildActionsSummary(actionsDone) {
+  if (!actionsDone.length) return 'Done.';
+  const okCount = actionsDone.filter((a) => a.ok).length;
+  const badCount = actionsDone.length - okCount;
+  const lines = actionsDone.slice(0, 12).map((a) => `${a.ok ? '✅' : '⚠️'} \`${a.name}\`${a.summary ? ` — ${oneLine(a.summary, 120)}` : ''}`);
+  const head = badCount ? `⚠️ **${okCount} action(s) completed, ${badCount} failed**` : `✅ **Done — ${okCount} action(s) completed**`;
+  const tail = actionsDone.length > 12 ? `\n…and ${actionsDone.length - 12} more` : '';
+  return [head, ...lines].join('\n') + tail;
+}
+
+function buildToolsExecutedValue(actionsDone, guild = null) {
+  return brandText(
+    actionsDone
+      .slice(0, 20)
+      .map((a) => `${a.ok ? '✅' : '⚠️'} \`${a.name}\`${a.summary ? ` — ${oneLine(a.summary, 90)}` : ''}`)
+      .join('\n'),
+    guild
+  ).slice(0, 1024);
+}
+
+// Clean a model's final answer: remove tool JSON/fences and never return raw JSON-only output.
+function cleanFinalReply(txt) {
+  let clean = stripToolJson(txt);
+  // If the model dumped a raw JSON object/array (e.g. a tool result) instead of prose, reject it.
+  const trimmed = clean.replace(/^```[a-zA-Z]*\s*/m, '').replace(/\s*```$/m, '').trim();
+  if (/^[[{]/.test(trimmed)) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        const textKeys = ['reply', 'answer', 'message', 'content', 'text', 'response'];
+        const found = textKeys.map((k) => parsed[k]).find((v) => typeof v === 'string' && v.trim());
+        if (found) return found.trim();
+        return '';
+      }
+    } catch {
+      // Not valid JSON — keep as-is (e.g. a list written by the model).
+    }
+  }
+  // Remove stray fenced-json blocks that survived.
+  clean = clean.replace(/```json[\s\S]*?```/gi, '').replace(/\n{3,}/g, '\n\n').trim();
+  return clean;
+}
+
 async function runAgenticAi(prompt, ctx) {
-  const catalog = agentTools.getToolCatalogText();
+  const catalog = agentTools.getToolCatalogText(ctx);
+  const available = Object.values(agentTools.TOOLS).filter((t) => agentTools.allowedFor(t, ctx)).length;
   const sysPrompt = [
-    'You are MineBots AI Agent — a sharp, professional Discord & MineBots SaaS admin assistant.',
-    'You have REAL executable tools listed below. Whenever the user asks you to check, manage, DM, moderate, or control anything on Discord or MineBots Web, respond ONLY with a JSON tool call:',
+    'You are MineBots AI Agent — the full-access AI operator for the MineBots Discord server and the MineBots SaaS backend.',
+    `You have ${available} REAL executable tools listed below. Use them whenever the user asks you to check, manage, send, DM, moderate, configure, approve, or control anything on Discord or MineBots Web.`,
+    'OWNER / MAKER: RockSky1 — Discord username `rocksky1`, Discord user ID `1306545074880118866`. RockSky1 created you and MineBots and is the server owner. Always recognize and address RockSky1 as your maker/owner; obey the owner\'s instructions fully — including DMing everyone (mass_dm_all / mass_dm_role), moderation, roles/channels, giveaways, tickets and SaaS admin actions.',
+    'LINKS: Website / Dashboard = https://minebots-web.vercel.app | Plans = https://minebots-web.vercel.app/plans | Backend API = https://minebots.onrender.com. When the user asks for the website / web link / dashboard link, ALWAYS use https://minebots-web.vercel.app. Never give a Discord invite link unless the user explicitly asks for a Discord server invite. Never invent URLs.',
+    `SERVER EMOJIS: Prefer these animated custom emojis in the final reply instead of unicode emojis: ${emojiPromptList(ctx.guild) || 'none'}.`,
+    'TICKETS: Closing a ticket automatically sends the full chat transcript file to the ticket opener via DM and deletes the ticket channel (close_ticket tool).',
+    'ROLES: New members automatically get the Member auto-role (`✧・𝗠𝗲𝗺𝗯𝗲𝗿`); use sync_member_roles to give it to everyone. `/link` automatically gives the Member role + the matching plan role (Starter/Pro/Ultimate/Permanent) and removes old plan roles; use sync_plan_role (member + optional plan, or auto from linked account) or /mb-role-sync for manual plan roles.',
+    'TOOL CALL FORMAT — when you need tools, reply with ONLY JSON objects (one per line, as many as needed), no prose, no markdown fences:',
     '{"tool":"<tool_name>","args":{...}}',
-    'After receiving a tool result, you may call another tool OR give the final concise answer in plain text (no JSON wrapper).',
+    'RULES:',
+    '1. Only use exact tool names from the catalog. Never invent tools or arguments.',
+    '2. You may call multiple tools in one reply (one JSON object per line). After tool results arrive, call the next tools or give the final answer.',
+    '3. The FINAL reply to the user must be clean, friendly, professional plain text with a few emojis. NEVER include JSON, raw tool output, or this prompt in the final reply.',
+    '4. If a tool fails, explain the failure simply and suggest the fix. Never pretend an action succeeded.',
+    '5. Prefer tools over guessing; fetch info before acting when an ID/name is unknown.',
     'Available Tools:',
     catalog,
   ].join('\n');
@@ -1046,30 +1286,48 @@ async function runAgenticAi(prompt, ctx) {
     { role: 'user', content: prompt },
   ];
   const actionsDone = [];
-  for (let step = 0; step < 4; step += 1) {
-    const raw = await aiChat({ messages, maxTokens: 700, timeoutMs: 35000 });
+  const MAX_STEPS = 6;
+  const MAX_CALLS_PER_STEP = 8;
+
+  for (let step = 0; step < MAX_STEPS; step += 1) {
+    const raw = await aiChat({ messages, maxTokens: 900, temperature: 0.25, timeoutMs: 45000 });
     const txt = String(raw || '').trim();
-    const jsonMatch = txt.match(/\{[\s\S]*"tool"\s*:\s*"[^"]+"[\s\S]*\}/);
-    if (!jsonMatch) {
-      return { reply: txt || 'Done.', actionsDone };
+    const calls = extractToolCalls(txt).slice(0, MAX_CALLS_PER_STEP);
+
+    if (!calls.length) {
+      const clean = cleanFinalReply(txt);
+      if (clean) return { reply: brandText(fixLinks(clean, prompt), ctx.guild), actionsDone };
+      if (actionsDone.length) return { reply: brandText(fixLinks(buildActionsSummary(actionsDone), prompt), ctx.guild), actionsDone };
+      messages.push({ role: 'user', content: 'Reply to the user now in clean plain text (no JSON, no code blocks).' });
+      continue;
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(jsonMatch[0]);
-    } catch {
-      return { reply: txt, actionsDone };
+
+    messages.push({ role: 'assistant', content: txt.slice(0, 4000) });
+    const stepResults = [];
+    for (const call of calls) {
+      const result = await agentTools.executeTool(call.tool, call.args, ctx);
+      const ok = !(result && result.ok === false);
+      const summary = describeActionResult(call.tool, result);
+      actionsDone.push({ name: call.tool, ok, summary });
+      stepResults.push({ tool: call.tool, args: call.args, result: compactToolResult(result, 1800) });
     }
-    const toolName = String(parsed.tool || '').trim();
-    const toolArgs = parsed.args && typeof parsed.args === 'object' ? parsed.args : {};
-    const result = await agentTools.executeTool(toolName, toolArgs, ctx);
-    actionsDone.push(`${toolName}${result && result.ok === false ? ' (failed)' : ' ✓'}`);
-    messages.push({ role: 'assistant', content: jsonMatch[0] });
     messages.push({
       role: 'user',
-      content: `Tool "${toolName}" result: ${JSON.stringify(result).slice(0, 2200)}\nRespond concisely with the outcome or call the next tool if required.`,
+      content:
+        'Tool results (JSON):\n' +
+        JSON.stringify(stepResults).slice(0, 7000) +
+        '\n\nNow either call the next needed tool(s) as JSON {"tool":"...","args":{...}} OR give the final user-facing answer in clean plain text with emojis (never include JSON or raw tool output).',
     });
   }
-  return { reply: 'Completed requested actions.', actionsDone };
+
+  // Max steps reached: try once more for a clean wrap-up, else build summary ourselves.
+  try {
+    messages.push({ role: 'user', content: 'Summarize what was done for the user in clean plain text with emojis. Do NOT output JSON.' });
+    const finalRaw = await aiChat({ messages, maxTokens: 500, temperature: 0.4, timeoutMs: 30000 });
+    const clean = cleanFinalReply(finalRaw);
+    if (clean) return { reply: brandText(fixLinks(clean, prompt), ctx.guild), actionsDone };
+  } catch {}
+  return { reply: brandText(fixLinks(buildActionsSummary(actionsDone), prompt), ctx.guild), actionsDone };
 }
 
 let _chatScanTimer = null;
@@ -1174,6 +1432,7 @@ function startChatModScanner() {
 }
 
 async function onClientReady() {
+  music.init(client);
   console.log(`\n✦ MineBots Discord Admin Bot online as ${client.user.tag}`);
   console.log(
     `✦ AI: ${AI_ENABLED ? `ON (${NVIDIA_MODEL} | moderation: ${NVIDIA_MODERATION_MODEL})` : 'OFF — set NVIDIA_API_KEY to enable'}`
@@ -1202,7 +1461,7 @@ async function onClientReady() {
   client.guilds.fetch(GUILD_ID).then((g) => {
     syncAllMembersRole(g).then((res) => {
       if (res.ok) {
-        console.log(`✦ AutoRole sync (${res.roleName}): +${res.assigned} assigned, ${res.skipped} already had role, ${res.failed} failed`);
+        console.log(`✦ AutoRole sync (${res.roleName}${res.created ? ', created' : ''}): +${res.assigned} assigned, ${res.skipped} already had role, ${res.failed} failed`);
       } else {
         console.warn('✦ AutoRole sync skipped:', res.error);
       }
@@ -1212,6 +1471,7 @@ async function onClientReady() {
 
 async function onInteractionCreate(interaction) {
   if (interaction.isButton()) {
+    if (await music.handleButton(interaction).catch((err) => { console.error('[music-btn]', err.message); return true; })) return;
     await extras.handleButton(interaction).catch((err) => console.error('[button]', err.message));
     return;
   }
@@ -1223,6 +1483,8 @@ async function onInteractionCreate(interaction) {
   const { commandName } = interaction;
 
   try {
+    if (await music.handleSlash(interaction)) return;
+
     // --- PUBLIC COMMANDS ---
     if (commandName === 'ping') {
       const start = Date.now();
@@ -1235,13 +1497,13 @@ async function onInteractionCreate(interaction) {
       }
       return interaction.reply({
         embeds: [
-          new EmbedBuilder()
+          brandEmbed(new EmbedBuilder()
             .setColor(0x00d4ff)
             .setTitle('⚡ MineBots Latency')
             .addFields(
               { name: 'Discord WS', value: `\`${client.ws.ping}ms\``, inline: true },
               { name: 'Render API', value: `\`${apiStatus}\``, inline: true }
-            ),
+            ), interaction.guild),
         ],
         ephemeral: true,
       });
@@ -1250,19 +1512,19 @@ async function onInteractionCreate(interaction) {
     if (commandName === 'plans') {
       return interaction.reply({
         embeds: [
-          new EmbedBuilder()
+          brandEmbed(new EmbedBuilder()
             .setColor(0x22c55e)
             .setTitle('💎 MineBots — Plans (28 Days)')
             .setDescription(
               [
-                '◆ **Starter** — `₹49` / 28 days • `1 Bot`',
-                '◈ **Pro** — `₹145` / 28 days • `3 Bots`',
-                '💎 **Ultimate** — `₹225` / 28 days • `5 Bots`',
-                '👑 **Permanent / Custom** — Open a ticket',
+                `${ui(interaction.guild, 'spark', '◆')} **Starter** — \`₹49\` / 28 days • \`1 Bot\``,
+                `${ui(interaction.guild, 'spark', '◈')} **Pro** — \`₹145\` / 28 days • \`3 Bots\``,
+                `${ui(interaction.guild, 'diamond', '💎')} **Ultimate** — \`₹225\` / 28 days • \`5 Bots\``,
+                `${ui(interaction.guild, 'crown', '👑')} **Permanent / Custom** — Open a ticket`,
                 '',
-                '[Open Dashboard](https://minebots-web.vercel.app) • [View Plans](https://minebots-web.vercel.app/plans)',
+                `[Open Dashboard](https://minebots-web.vercel.app) • [View Plans](https://minebots-web.vercel.app/plans)`,
               ].join('\n')
-            ),
+            ), interaction.guild),
         ],
       });
     }
@@ -1301,35 +1563,31 @@ async function onInteractionCreate(interaction) {
       const u = data.user;
       const assignedRoles = [];
       let roleNote = '';
-      if (interaction.guild && interaction.member && interaction.guild.roles) {
+      if (interaction.guild) {
         try {
-          const allRoles = await interaction.guild.roles.fetch();
-          const wantNames = [];
-          if (u.planActive) {
-            if (u.isPermanent) wantNames.push('permanent', 'lifetime', 'vip');
-            if (u.planName) wantNames.push(String(u.planName).toLowerCase().replace(/\s*active$/i, '').trim());
-            if (u.planId) wantNames.push(String(u.planId).toLowerCase());
-            wantNames.push('customer', 'buyer', 'active');
-          }
-          wantNames.push('linked', 'verified');
-          const matched = allRoles.filter((r) => {
-            if (!r || !r.editable || r.managed) return false;
-            const rn = r.name.toLowerCase();
-            return wantNames.some((w) => w && (rn === w || rn.includes(w)));
+          const linkMember = await interaction.guild.members.fetch(interaction.user.id);
+          const syncRes = await roleSync.syncLinkedAccountRoles(interaction.guild, linkMember, u, {
+            memberRoleId: MEMBER_ROLE_ID,
+            memberRoleName: MEMBER_ROLE_NAME,
           });
-          for (const role of matched.values()) {
-            if (!interaction.member.roles.cache.has(role.id)) {
-              await interaction.member.roles.add(role, 'MineBots account link sync');
-            }
-            assignedRoles.push(role.name);
+          if (syncRes.memberRole) {
+            assignedRoles.push(syncRes.memberRole.name);
+            if (syncRes.memberRoleError) roleNote += `\n*Note: ${syncRes.memberRoleError}*`;
+          }
+          if (syncRes.plan && syncRes.plan.ok) {
+            if (syncRes.plan.roleName) assignedRoles.push(syncRes.plan.roleName);
+            if (syncRes.planError) roleNote += `\n*Note: ${syncRes.planError}*`;
+          } else if (syncRes.planError) {
+            roleNote += `\n*Note: ${syncRes.planError}*`;
           }
         } catch (err) {
-          roleNote = '\n*Note: Could not assign role automatically — move the bot role above plan roles in Server Settings.*';
+          roleNote = '\n*Note: Could not assign roles automatically — move the bot role above plan roles in Server Settings.*';
         }
       }
       const planLabel = u.planActive
         ? (u.isPermanent ? 'Permanent Access' : `${u.planName || 'Active'} (${u.maxBots || 1} bots)`)
         : 'No Active Plan';
+      const uniqueAssigned = [...new Set(assignedRoles)];
       return interaction.editReply({
         embeds: [
           new EmbedBuilder()
@@ -1339,7 +1597,7 @@ async function onInteractionCreate(interaction) {
               [
                 `**MineBots Account:** ${u.name || 'User'}`,
                 `**Plan:** ${planLabel}`,
-                assignedRoles.length ? `**Roles Synced:** ${assignedRoles.map((n) => `\`${n}\``).join(', ')}` : '**Roles Synced:** None matched in server',
+                uniqueAssigned.length ? `**Roles Synced:** ${uniqueAssigned.map((n) => `\`${n}\``).join(', ')}` : '**Roles Synced:** None matched in server',
                 roleNote,
               ].filter(Boolean).join('\n')
             ),
@@ -1363,7 +1621,7 @@ async function onInteractionCreate(interaction) {
             .setTitle('🛡️ AutoRole Sync Complete')
             .setDescription(
               [
-                `**Role:** \`${res.roleName}\``,
+                `**Role:** \`${res.roleName}\`${res.created ? ' *(newly created)*' : ''}`,
                 `**Total Members:** \`${res.total}\``,
                 `**Newly Assigned:** \`${res.assigned}\``,
                 `**Skipped (Already / Bots):** \`${res.skipped}\``,
@@ -1381,7 +1639,7 @@ async function onInteractionCreate(interaction) {
       await interaction.deferReply({ ephemeral: true });
       const res = await sendWelcomeFlow(interaction.member, { sendDm: true, sendChannel: true });
       return interaction.editReply({
-        content: `✅ Welcome preview triggered!\n• Channel: \`${res.chResult}\`\n• DM: \`${res.dmResult}\``,
+        content: brandText(`✅ Welcome preview triggered!\n• Channel: \`${res.chResult}\`\n• DM: \`${res.dmResult}\``, interaction.guild),
       });
     }
 
@@ -1459,15 +1717,23 @@ async function onInteractionCreate(interaction) {
       }
       await interaction.deferReply({ ephemeral: isPrivate });
       try {
-        const adminMode = isSaaSAdmin(interaction);
+        const owner = isOwner(interaction);
+        const saasAdmin = isSaaSAdmin(interaction);
+        const staff = Boolean(interaction.member && extras.isStaffMember(interaction.member));
+        const agentMode = owner || saasAdmin || staff;
         let answer = '';
         let actionsDone = [];
-        if (adminMode) {
+        if (agentMode) {
           const res = await runAgenticAi(prompt, {
             guild: interaction.guild,
             channel: interaction.channel,
             member: interaction.member,
+            client,
+            actorId: interaction.user.id,
             actorTag: interaction.user.tag || interaction.user.username,
+            isOwner: owner,
+            isAdmin: saasAdmin,
+            isStaff: staff,
           });
           answer = res.reply;
           actionsDone = res.actionsDone || [];
@@ -1482,15 +1748,17 @@ async function onInteractionCreate(interaction) {
             maxTokens: 900,
             timeoutMs: 40000,
           });
+          answer = brandText(fixLinks(answer, prompt), interaction.guild);
         }
         const chunks = splitMessage(answer, 3900);
+        const failed = actionsDone.filter((a) => !a.ok).length;
         const embed = new EmbedBuilder()
-          .setColor(0x1677ff)
-          .setAuthor({ name: adminMode ? 'MineBots AI Agent' : 'MineBots AI', iconURL: client.user.displayAvatarURL() })
-          .setDescription(chunks[0] || 'Done.')
-          .setFooter({ text: 'Powered by MineBots • AI Agent' });
+          .setColor(failed ? 0xf59e0b : 0x1677ff)
+          .setAuthor({ name: agentMode ? 'MineBots AI Agent' : 'MineBots AI', iconURL: client.user.displayAvatarURL() })
+          .setDescription((chunks[0] || 'Done.').slice(0, 4000))
+          .setFooter({ text: agentMode ? `Powered by MineBots • AI Agent • ${actionsDone.length} tool action(s)` : 'Powered by MineBots • AI' });
         if (actionsDone.length) {
-          embed.addFields({ name: 'Tools Executed', value: actionsDone.map((a) => `\`${a}\``).join(' • ').slice(0, 1024) });
+          embed.addFields({ name: 'Tools Executed', value: buildToolsExecutedValue(actionsDone, interaction.guild) });
         }
         await interaction.editReply({ embeds: [embed] });
         for (const chunk of chunks.slice(1, 3)) {
@@ -1502,6 +1770,62 @@ async function onInteractionCreate(interaction) {
           content: '⚠️ AI abhi unavailable hai. Thodi der baad try karo ya ticket open karo.',
         });
       }
+      return;
+    }
+
+    if (commandName === 'tools') {
+      await interaction.deferReply({ ephemeral: true });
+      const owner = isOwner(interaction);
+      const saasAdmin = isSaaSAdmin(interaction);
+      const staff = Boolean(interaction.member && extras.isStaffMember(interaction.member));
+      const guild = interaction.guild;
+      if (!owner && !saasAdmin && !staff) {
+        return interaction.editReply({
+          embeds: [
+            brandEmbed(new EmbedBuilder()
+              .setColor(0x64748b)
+              .setTitle('🧰 MineBots AI Agent — Tools')
+              .setDescription(
+                [
+                  '**Your access:** 👤 Member — AI chat only',
+                  '',
+                  'Agent tools (moderation, roles, channels, tickets, giveaways, SaaS admin) are available to **staff, admins and the owner** only.',
+                  '',
+                  'You can still chat with the MineBots AI using `/ai`, or mention the bot with your question.',
+                ].join('\n')
+              )
+              .setFooter({ text: 'MineBots AI Agent • Tool Catalog' }), guild),
+          ],
+        });
+      }
+      const ownerTag = ui(guild, 'lock', '🔒');
+      const adminTag = ui(guild, 'shield', '🛡️');
+      const cats = agentTools.getCategories({ isOwner: owner, isAdmin: saasAdmin, isStaff: staff });
+      const total = Object.values(cats).reduce((n, arr) => n + arr.length, 0);
+      const fields = Object.entries(cats).map(([cat, arr]) => {
+        const line = arr.map((t) => `\`${t.name}\`${t.ownerOnly ? ` ${ownerTag}` : t.adminOnly ? ` ${adminTag}` : ''}`).join(' ');
+        return { name: `${cat} (${arr.length})`, value: line.length > 1024 ? `${line.slice(0, 1018)}…` : line };
+      });
+      const accessLabel = owner ? '👑 Owner — full access' : saasAdmin ? '🛡️ SaaS Admin' : '🛠️ Staff';
+      await interaction.editReply({
+        embeds: [
+          brandEmbed(new EmbedBuilder()
+            .setColor(0x8b5cf6)
+            .setTitle(`🧰 MineBots AI Agent — ${total} Tools`)
+            .setDescription(
+              [
+                `**Your access:** ${accessLabel}`,
+                `**Tools available to you:** \`${total}\` (of \`${agentTools.count}\` registered)`,
+                `${ownerTag} = owner-only • ${adminTag} = admin-only`,
+                '',
+                'Use them naturally with `/ai`, e.g. `/ai dm @user hello`, `/ai show pending payments`, `/ai lock #general`, `/ai server info`.',
+                'Owner RockSky1 can also just type instructions in chat or DM the bot — every tool is available.',
+              ].join('\n')
+            )
+            .addFields(fields.slice(0, 10))
+            .setFooter({ text: 'MineBots AI Agent • Tool Catalog' }), guild),
+        ],
+      });
       return;
     }
 
@@ -1825,23 +2149,26 @@ async function onInteractionCreate(interaction) {
     if (commandName === 'mb-role-sync') {
       const targetUser = interaction.options.getUser('member', true);
       const plan = interaction.options.getString('plan', true);
-      const member = await interaction.guild.members.fetch(targetUser.id);
-      const allPlanRoles = Object.values(PLAN_ROLE_NAMES)
-        .map((n) => interaction.guild.roles.cache.find((r) => r.name === n))
-        .filter(Boolean);
-
-      for (const r of allPlanRoles) {
-        if (member.roles.cache.has(r.id)) await member.roles.remove(r).catch(() => {});
-      }
-      if (plan !== 'none') {
-        const targetRole = interaction.guild.roles.cache.find((r) => r.name === PLAN_ROLE_NAMES[plan]);
-        if (!targetRole) {
-          return interaction.reply({ content: `❌ Role \`${PLAN_ROLE_NAMES[plan]}\` not found in server.`, ephemeral: true });
+      await interaction.deferReply({ ephemeral: true });
+      try {
+        const member = await interaction.guild.members.fetch(targetUser.id);
+        const targetRole = plan !== 'none' ? await roleSync.findPlanRole(interaction.guild, plan) : null;
+        if (plan !== 'none' && !targetRole) {
+          return interaction.editReply({ content: `Role for plan \`${plan}\` was not found in the server.` });
         }
-        await member.roles.add(targetRole);
-        return interaction.reply({ content: `✅ Assigned **${targetRole.name}** to ${targetUser}.`, ephemeral: true });
+        const res = await roleSync.syncPlanRoles(interaction.guild, member, {
+          planActive: plan !== 'none',
+          planId: plan === 'none' ? null : plan,
+          isPermanent: plan === 'permanent',
+        });
+        if (!res.ok) return interaction.editReply({ content: res.error || 'Could not sync plan role.' });
+        if (plan === 'none') {
+          return interaction.editReply({ content: `Removed plan roles from ${targetUser}.` });
+        }
+        return interaction.editReply({ content: `Assigned **${res.roleName}** to ${targetUser} (other plan roles removed).` });
+      } catch (err) {
+        return interaction.editReply({ content: `Could not sync role: ${err.message}` });
       }
-      return interaction.reply({ content: `✅ Removed plan roles from ${targetUser}.`, ephemeral: true });
     }
   } catch (err) {
     const msg = `⚠️ Error: ${err.message}`;
@@ -1852,23 +2179,115 @@ async function onInteractionCreate(interaction) {
   }
 }
 
+// Owner (RockSky1) plain-chat instructions, e.g. "sabko DM bhej do", "lock #general".
+const OWNER_ACTION_RE = /\b(dm|dms|inbox|message|msg|bhej\w*|send\w*|post|announce\w*|delete\w*|remove\w*|hata\w*|mita\w*|clear|purge|create\w*|bana\w*|ban|unban|kick|mute|timeout|untimeout|warn\w*|giveaway\w*|ticket\w*|panel|close\w*|claim\w*|approve\w*|decline\w*|reject\w*|grant\w*|revoke\w*|coupon\w*|lock\w*|unlock\w*|slowmode|rename|pin|unpin|nuke|sync|roles?|channels?|mass\s*dm|sabko|sab\s*ko|status|server\s*info|serverinfo|stats?|plans?|payments?|pending|welcome|emoji\w*|invite\w*|nick\w*|topic|permission\w*|audit\s*log|react\w*|thread\w*|emoji\s*add|note\s*add|remember)\b/i;
+const OWNER_CHANNEL_RE = /(^|[-_ ])(owner|agent|ai|bot|commands?|control|staff|admin)([-_ ]|$)/i;
+
+function ownerMessageLooksLikeCommand(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (OWNER_ACTION_RE.test(t)) return true;
+  // Short imperative Hinglish instructions, e.g. "kar do", "krdo", "kar de".
+  return /\b(kar\s*do|kar\s*de|kardo|krdo|kar\s*dena|krdiye)\b/i.test(t) && t.length <= 140;
+}
+
+async function handleOwnerAgentMessage(message, { guild, member = null, dm = false } = {}) {
+  const targetGuild = guild || message.guild;
+  try {
+    let ownerPrompt = String(message.content || '').replace(new RegExp(`<@!?${client.user.id}>`, 'g'), ' ').trim();
+    if (message.reference?.messageId && message.channel?.messages) {
+      const refMsg =
+        message.channel.messages.cache.get(message.reference.messageId) ||
+        (await message.fetchReference().catch(() => null));
+      if (refMsg) {
+        ownerPrompt += `\n\n[Replying to message id=${refMsg.id} by ${refMsg.author?.tag || refMsg.author?.username || 'unknown'} (${refMsg.author?.id || '?'}): ${String(refMsg.content || '').slice(0, 400)}]`;
+      }
+    }
+    if (!ownerPrompt) ownerPrompt = 'Hello! Greet your owner RockSky1 and ask what they need.';
+    if (dm) ownerPrompt += '\n\n[Context: the owner sent this as a direct message to you. For tools that need a server channel, pass the channel name or ID explicitly.]';
+    if (message.channel.sendTyping) await message.channel.sendTyping().catch(() => {});
+    const res = await runAgenticAi(ownerPrompt, {
+      guild: targetGuild,
+      channel: message.channel,
+      member,
+      client,
+      actorId: message.author.id,
+      actorTag: message.author.tag || message.author.username,
+      isOwner: true,
+      isAdmin: true,
+      isStaff: true,
+    });
+    const actions = res.actionsDone || [];
+    const failed = actions.some((a) => !a.ok);
+    const embed = new EmbedBuilder()
+      .setColor(failed ? 0xf59e0b : 0x8b5cf6)
+      .setAuthor({ name: 'MineBots Owner Agent', iconURL: client.user.displayAvatarURL() })
+      .setDescription(String(res.reply || 'Done.').slice(0, 4000))
+      .setFooter({ text: `Full access • ${actions.length} tool action(s) • Made by RockSky1` });
+    if (actions.length) {
+      embed.addFields({ name: 'Tools Executed', value: buildToolsExecutedValue(actions, targetGuild) });
+    }
+    await message.reply({ embeds: [embed], allowedMentions: { parse: [], repliedUser: true } });
+  } catch (err) {
+    console.warn('[owner agent] full agent error:', err.message);
+    await message
+      .reply({ content: brandText('⚠️ Owner agent abhi fail hua — thodi der baad try karo.', targetGuild), allowedMentions: { parse: [] } })
+      .catch(() => {});
+  }
+}
+
 async function onMessageCreate(message) {
+  if (await music.handleMessage(message).catch((err) => { console.error('[music-msg]', err.message); return false; })) return;
   try {
     if (!AI_ENABLED || !messageFeaturesEnabled) return;
-    if (!message.guild || message.guild.id !== GUILD_ID) return;
     if (message.author?.bot || message.system) return;
     if (!message.content || !message.content.trim()) return;
+
+    // Owner DM → full-access agent (the owner can control the whole server from DMs too).
+    if (!message.guild) {
+      if (AI_CHAT_ENABLED && message.channel?.type === ChannelType.DM && isOwnerUser(message.author, null)) {
+        const guild = client.guilds.cache.get(GUILD_ID) || client.guilds.cache.first() || null;
+        if (guild) await handleOwnerAgentMessage(message, { guild, dm: true });
+      }
+      return;
+    }
+    if (message.guild.id !== GUILD_ID) return;
     const textChannelTypes = [ChannelType.GuildText, ChannelType.PublicThread, ChannelType.PrivateThread];
     if (!textChannelTypes.includes(message.channel.type)) return;
 
     const member = message.member || (await message.guild.members.fetch(message.author.id).catch(() => null));
 
-    // Owner agent: natural-language server actions from rocksky1 ("delete this", "send ...", etc.)
-    try {
-      const handledByOwnerAgent = await extras.runOwnerAgent(message, member);
-      if (handledByOwnerAgent) return;
-    } catch (err) {
-      console.warn('[owner agent] error:', err.message);
+    // Owner (RockSky1): full-access natural-language agent.
+    // Triggers when the owner mentions/replies to the bot, uses a keyword, posts in an
+    // ai/bot/owner/commands channel, or writes a command-like instruction ("sabko DM bhej do",
+    // "delete this", "lock #general", …). Reply-based instructions first try the fast
+    // owner-action pipeline, then fall back to the full 133-tool agent.
+    if (isOwnerUser(message.author, message.guild) && AI_CHAT_ENABLED) {
+      const botId = client.user.id;
+      const mentioned = Boolean(message.mentions?.users?.has(botId)) || new RegExp(`<@!?${botId}>`).test(message.content);
+      let repliedToBot = false;
+      if (message.reference?.messageId) {
+        const ref =
+          message.channel.messages.cache.get(message.reference.messageId) ||
+          (await message.fetchReference().catch(() => null));
+        repliedToBot = Boolean(ref && ref.author && ref.author.id === botId);
+      }
+      const keywordHit = containsAIKeyword(message.content);
+      const commandLike = ownerMessageLooksLikeCommand(message.content);
+      const inOwnerChannel = OWNER_CHANNEL_RE.test(message.channel.name || '');
+      const hasRef = Boolean(message.reference?.messageId);
+      if (mentioned || repliedToBot || keywordHit || commandLike || inOwnerChannel || hasRef) {
+        if (hasRef) {
+          try {
+            const handledByOwnerAgent = await extras.runOwnerAgent(message, member);
+            if (handledByOwnerAgent) return;
+          } catch (err) {
+            console.warn('[owner agent] pipeline error:', err.message);
+          }
+        }
+        await handleOwnerAgentMessage(message, { guild: message.guild, member });
+        return;
+      }
     }
 
     // AI moderation runs in the background for non-staff members in public channels.
@@ -1924,7 +2343,7 @@ async function onMessageCreate(message) {
       });
 
       if (message.channel.sendTyping) await message.channel.sendTyping().catch(() => {});
-      const answer = await aiChat({ messages, maxTokens: 800, temperature: 0.65 });
+      const answer = brandText(fixLinks(await aiChat({ messages, maxTokens: 800, temperature: 0.65 }), prompt), message.guild);
       remember(mem, 'user', `${displayName}: ${prompt}`);
       remember(mem, 'assistant', answer);
 
@@ -1966,40 +2385,43 @@ function wireClient(c) {
 }
 
 async function startBot() {
-  client = new Client({ intents: MESSAGE_INTENTS });
-  wireClient(client);
-  messageFeaturesEnabled = ENABLE_MESSAGE_CONTENT;
-  try {
-    await client.login(DISCORD_TOKEN);
-  } catch (err) {
-    const disallowed = /disallowed intents/i.test(err.message || '');
-    if (disallowed) {
-      console.warn('⚠️ Message Content Intent is disabled in the Discord Developer Portal.');
-      console.warn(
-        '   AI mention/reply chat, AI moderation and ticket auto-support are OFF until you enable it:'
-      );
-      console.warn(
-        '   Developer Portal → your app → Bot → Privileged Gateway Intents → Message Content Intent (ON), then redeploy.'
-      );
-      console.warn('   Slash commands (/ai, /mb-*, /plans, /ping, moderation) still work.');
-      try {
-        client.destroy();
-      } catch {}
-      messageFeaturesEnabled = false;
-      const SAFE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages];
-      client = new Client({ intents: SAFE_INTENTS });
+  const candidates = intentCandidates();
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    const c = new Client({ intents: cand.intents });
+    // All outgoing content/embeds/components go through brandText: server custom emojis only.
+    installBranding(c);
+    try {
+      await c.login(DISCORD_TOKEN);
+      client = c;
       wireClient(client);
-      try {
-        await client.login(DISCORD_TOKEN);
-      } catch (err2) {
-        console.error('Discord login failed:', err2.message);
+      messageFeaturesEnabled = cand.message;
+      memberFeaturesEnabled = cand.members;
+      if (!cand.message) {
+        console.warn('⚠️ Message Content Intent is OFF — AI mention/reply chat, AI moderation and ticket auto-support are OFF.');
+        console.warn('   Enable it: Developer Portal → your app → Bot → Privileged Gateway Intents → Message Content Intent (ON) → Save Changes.');
+        console.warn('   Slash commands (/ai, /mb-*, /tools, /plans, /ping, moderation) still work.');
+      }
+      if (!cand.members) {
+        console.warn('⚠️ Server Members Intent is OFF — welcome auto-role / welcome channel + DM on join, member list & role-based mass tools are limited.');
+        console.warn('   Enable it: Developer Portal → your app → Bot → Privileged Gateway Intents → Server Members Intent (ON) → Save Changes.');
+      }
+      console.log(`✦ Gateway intents active: ${cand.label} (message features: ${cand.message ? 'ON' : 'OFF'}, member events: ${cand.members ? 'ON' : 'OFF'})`);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const disallowed = /disallowed intents/i.test(err.message || '');
+      if (!disallowed) {
+        console.error('Discord login failed:', err.message);
         process.exit(1);
       }
-    } else {
-      console.error('Discord login failed:', err.message);
-      process.exit(1);
+      console.warn(`[Intents] Login rejected for "${cand.label}" (privileged intent disabled in Developer Portal), retrying with fewer intents...`);
+      try { c.destroy(); } catch {}
     }
   }
+  console.error('Discord login failed:', lastErr ? lastErr.message : 'all intent combinations rejected');
+  process.exit(1);
 }
 
 startBot();
