@@ -83,6 +83,7 @@ const AI_ENABLED = Boolean(NVIDIA_API_KEY) && envFlag('AI_ENABLED', true);
 const AI_CHAT_ENABLED = AI_ENABLED && envFlag('AI_CHAT_ENABLED', true);
 const AI_MODERATION_ENABLED = AI_ENABLED && envFlag('AI_MODERATION_ENABLED', true);
 const ENABLE_MESSAGE_CONTENT = envFlag('ENABLE_MESSAGE_CONTENT', true);
+const ENABLE_MEMBERS_INTENT = envFlag('ENABLE_MEMBERS_INTENT', true);
 const AI_MEMORY_LIMIT = 16;
 const AI_COOLDOWN_MS = parseInt(process.env.AI_COOLDOWN_MS, 10) || 3000;
 // Any normal user message containing one of these keywords (case-insensitive) triggers AI chat,
@@ -100,6 +101,7 @@ const AI_SUPPORT_CHANNEL_IDS = new Set(parseIdList(process.env.AI_SUPPORT_CHANNE
 const AI_MOD_LOG_CHANNEL_ID = (process.env.AI_MOD_LOG_CHANNEL_ID || '').trim();
 
 let messageFeaturesEnabled = false;
+let memberFeaturesEnabled = false;
 
 // Render Free Web Service /health keep-alive server
 http
@@ -115,6 +117,7 @@ http
         aiChatEnabled: AI_CHAT_ENABLED,
         aiModerationEnabled: AI_MODERATION_ENABLED,
         messageFeaturesEnabled,
+        memberFeaturesEnabled,
         aiKeywords: AI_KEYWORDS,
       })
     );
@@ -793,10 +796,30 @@ const extras = createExtras({
 
 let client;
 
-const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMembers];
-const MESSAGE_INTENTS = ENABLE_MESSAGE_CONTENT
-  ? [...BASE_INTENTS, GatewayIntentBits.MessageContent]
-  : BASE_INTENTS;
+// Recommended base intents (both non-privileged).
+const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages];
+// Build intent sets to try at login. Message Content and Server Members are
+// independent privileged intents — if one is disabled in the Developer Portal
+// the bot still starts and keeps every feature the enabled intents allow.
+function intentCandidates() {
+  const g = GatewayIntentBits;
+  const base = [...BASE_INTENTS];
+  const withMsg = (arr) => (ENABLE_MESSAGE_CONTENT ? [...arr, g.MessageContent] : arr);
+  const withMem = (arr) => (ENABLE_MEMBERS_INTENT ? [...arr, g.GuildMembers] : arr);
+  const list = [
+    { label: 'full', intents: withMsg(withMem(base)), message: ENABLE_MESSAGE_CONTENT, members: ENABLE_MEMBERS_INTENT },
+    { label: 'messages-only', intents: withMsg(base), message: ENABLE_MESSAGE_CONTENT, members: false },
+    { label: 'members-only', intents: withMem(base), message: false, members: ENABLE_MEMBERS_INTENT },
+    { label: 'base', intents: base, message: false, members: false },
+  ];
+  const seen = new Set();
+  return list.filter((c) => {
+    const key = [...new Set(c.intents)].sort().join(',');
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
 function makeWelcomeAttachment(member) {
   // Personalized GIF: member's name is rendered into the blank box of the banner.
@@ -2236,40 +2259,41 @@ function wireClient(c) {
 }
 
 async function startBot() {
-  client = new Client({ intents: MESSAGE_INTENTS });
-  wireClient(client);
-  messageFeaturesEnabled = ENABLE_MESSAGE_CONTENT;
-  try {
-    await client.login(DISCORD_TOKEN);
-  } catch (err) {
-    const disallowed = /disallowed intents/i.test(err.message || '');
-    if (disallowed) {
-      console.warn('⚠️ Message Content Intent is disabled in the Discord Developer Portal.');
-      console.warn(
-        '   AI mention/reply chat, AI moderation and ticket auto-support are OFF until you enable it:'
-      );
-      console.warn(
-        '   Developer Portal → your app → Bot → Privileged Gateway Intents → Message Content Intent (ON), then redeploy.'
-      );
-      console.warn('   Slash commands (/ai, /mb-*, /plans, /ping, moderation) still work.');
-      try {
-        client.destroy();
-      } catch {}
-      messageFeaturesEnabled = false;
-      const SAFE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages];
-      client = new Client({ intents: SAFE_INTENTS });
+  const candidates = intentCandidates();
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    const c = new Client({ intents: cand.intents });
+    try {
+      await c.login(DISCORD_TOKEN);
+      client = c;
       wireClient(client);
-      try {
-        await client.login(DISCORD_TOKEN);
-      } catch (err2) {
-        console.error('Discord login failed:', err2.message);
+      messageFeaturesEnabled = cand.message;
+      memberFeaturesEnabled = cand.members;
+      if (!cand.message) {
+        console.warn('⚠️ Message Content Intent is OFF — AI mention/reply chat, AI moderation and ticket auto-support are OFF.');
+        console.warn('   Enable it: Developer Portal → your app → Bot → Privileged Gateway Intents → Message Content Intent (ON) → Save Changes.');
+        console.warn('   Slash commands (/ai, /mb-*, /tools, /plans, /ping, moderation) still work.');
+      }
+      if (!cand.members) {
+        console.warn('⚠️ Server Members Intent is OFF — welcome auto-role / welcome channel + DM on join, member list & role-based mass tools are limited.');
+        console.warn('   Enable it: Developer Portal → your app → Bot → Privileged Gateway Intents → Server Members Intent (ON) → Save Changes.');
+      }
+      console.log(`✦ Gateway intents active: ${cand.label} (message features: ${cand.message ? 'ON' : 'OFF'}, member events: ${cand.members ? 'ON' : 'OFF'})`);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const disallowed = /disallowed intents/i.test(err.message || '');
+      if (!disallowed) {
+        console.error('Discord login failed:', err.message);
         process.exit(1);
       }
-    } else {
-      console.error('Discord login failed:', err.message);
-      process.exit(1);
+      console.warn(`[Intents] Login rejected for "${cand.label}" (privileged intent disabled in Developer Portal), retrying with fewer intents...`);
+      try { c.destroy(); } catch {}
     }
   }
+  console.error('Discord login failed:', lastErr ? lastErr.message : 'all intent combinations rejected');
+  process.exit(1);
 }
 
 startBot();
