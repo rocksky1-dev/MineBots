@@ -52,13 +52,14 @@ const {
 const { createExtras } = require('./extras.js');
 const { buildWelcomeAttachment } = require('./welcome_gif.js');
 const { createAgentTools } = require('./agent_tools.js');
+const roleSync = require('./role_sync.js');
 const { brandText, brandEmbed, ui, buttonEmoji, emojiPromptList, installBranding } = require('./emojis.js');
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID || '1478234346229075978';
 const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '';
-const MEMBER_ROLE_ID = process.env.MEMBER_ROLE_ID || '';
-const MEMBER_ROLE_NAME = process.env.MEMBER_ROLE_NAME || 'Member';
+const MEMBER_ROLE_ID = process.env.MEMBER_ROLE_ID || roleSync.DEFAULT_MEMBER_ROLE_ID;
+const MEMBER_ROLE_NAME = process.env.MEMBER_ROLE_NAME || roleSync.DEFAULT_MEMBER_ROLE_NAME;
 const WELCOME_GIF_PATH = path.join(__dirname, 'welcome.gif');
 const BOT_BANNER_PATH = path.join(__dirname, 'bot-banner.png');
 const API_URL = (process.env.MINEBOTS_API_URL || 'https://minebots.onrender.com').replace(/\/+$/, '');
@@ -161,12 +162,7 @@ if (!DISCORD_TOKEN) {
   process.exit(1);
 }
 
-const PLAN_ROLE_NAMES = {
-  permanent: '✦・𝑷𝒆𝒓𝒎𝒂𝒏𝒆𝒏𝒕',
-  ultimate: '💎・𝑼𝒍𝒕𝒊𝒎𝒂𝒕𝒆',
-  pro: '◈・𝗣𝗿𝗼',
-  starter: '◆・𝗦𝘁𝗮𝗿𝘁𝗲𝗿',
-};
+const PLAN_ROLE_NAMES = roleSync.PLAN_ROLE_NAMES;
 
 let cachedToken = null;
 
@@ -554,13 +550,13 @@ function buildCommands() {
     new SlashCommandBuilder().setName('status').setDescription('Show live MineBots backend & Discord server status'),
     new SlashCommandBuilder()
       .setName('link')
-      .setDescription('Link your MineBots account using your code (e.g. MB-0SG5)')
+      .setDescription('Link your MineBots account (auto-syncs Member + plan role)')
       .addStringOption((o) =>
         o.setName('code').setDescription('Code from your MineBots Profile (e.g. MB-0SG5)').setRequired(true)
       ),
     new SlashCommandBuilder()
       .setName('sync-roles')
-      .setDescription('[Admin] Give the Member role to all existing server members'),
+      .setDescription('[Admin] Give the Member role to all members (creates it if missing)'),
     new SlashCommandBuilder()
       .setName('test-welcome')
       .setDescription('[Admin] Preview the welcome channel ping, GIF & DM message'),
@@ -849,20 +845,14 @@ function makeWelcomeAttachment(member) {
   return null;
 }
 
-// Names are matched with NFKC normalization (normalizeName) so stylized Unicode
-// names like "╭・👋・𝒲𝑒𝓁𝒸𝑜𝓂𝑒" still match "welcome".
+// Member role matching handles stylised Unicode names (math bold, small-caps,
+// decorations) via role_sync.js (NFKC + transliteration + compact keys).
 async function findMemberRole(guild) {
-  const roles = await guild.roles.fetch();
-  if (MEMBER_ROLE_ID && roles.has(MEMBER_ROLE_ID)) return roles.get(MEMBER_ROLE_ID);
-  const target = normalizeName(MEMBER_ROLE_NAME);
-  const compact = (s) => normalizeName(s).replace(/[^a-z0-9]+/g, '');
-  const targetCompact = compact(target);
-  return (
-    roles.find((r) => r && !r.managed && normalizeName(r.name) === target) ||
-    roles.find((r) => r && !r.managed && compact(r.name) === targetCompact) ||
-    roles.find((r) => r && !r.managed && normalizeName(r.name).includes(target)) ||
-    null
-  );
+  return roleSync.findMemberRole(guild, { id: MEMBER_ROLE_ID, name: MEMBER_ROLE_NAME });
+}
+
+async function ensureMemberRole(guild) {
+  return roleSync.ensureMemberRole(guild, { id: MEMBER_ROLE_ID, name: MEMBER_ROLE_NAME });
 }
 
 async function findWelcomeChannel(guild) {
@@ -880,32 +870,7 @@ async function findWelcomeChannel(guild) {
 }
 
 async function syncAllMembersRole(guild) {
-  const role = await findMemberRole(guild);
-  if (!role) return { ok: false, error: `Role "${MEMBER_ROLE_NAME}" not found.` };
-  if (!role.editable) return { ok: false, error: `Move the bot role above "${role.name}" in Server Settings.` };
-  let members;
-  try {
-    members = await guild.members.fetch();
-  } catch (err) {
-    return { ok: false, error: `Enable "Server Members Intent" in Discord Developer Portal (${err.message}).` };
-  }
-  let assigned = 0;
-  let skipped = 0;
-  let failed = 0;
-  for (const m of members.values()) {
-    if (m.user.bot || m.roles.cache.has(role.id)) {
-      skipped += 1;
-      continue;
-    }
-    try {
-      await m.roles.add(role, 'MineBots AutoRole sync');
-      assigned += 1;
-      await new Promise((r) => setTimeout(r, 180));
-    } catch {
-      failed += 1;
-    }
-  }
-  return { ok: true, roleName: role.name, total: members.size, assigned, skipped, failed };
+  return roleSync.syncAllMembersRole(guild, { id: MEMBER_ROLE_ID, name: MEMBER_ROLE_NAME });
 }
 
 function buildWelcomeEmbed(member, isDm = false) {
@@ -987,9 +952,14 @@ async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {
 
 async function onGuildMemberAdd(member) {
   if (!member || member.user.bot) return;
-  // 1. Auto-assign Member role
+  // 1. Auto-assign Member role (creates the role automatically if missing)
   try {
-    const role = await findMemberRole(member.guild);
+    let role = await findMemberRole(member.guild);
+    if (!role) {
+      const ensured = await ensureMemberRole(member.guild);
+      role = ensured.role;
+      if (ensured.created && role) console.log(`✦ Auto-created Member role "${role.name}" (${role.id})`);
+    }
     if (role && role.editable && !member.roles.cache.has(role.id)) {
       await member.roles.add(role, 'MineBots AutoRole on join');
       console.log(`✦ AutoRole "${role.name}" assigned to ${member.user.tag || member.user.username}`);
@@ -1078,6 +1048,7 @@ const agentTools = createAgentTools({
   findWelcomeChannel,
   syncAllMembersRole,
   sendWelcomeFlow,
+  roleSync,
   getModLogChannel,
   getExtras: () => extras,
   emojisDir: path.join(__dirname, 'emojis'),
@@ -1282,6 +1253,7 @@ async function runAgenticAi(prompt, ctx) {
     'LINKS: Website / Dashboard = https://minebots-web.vercel.app | Plans = https://minebots-web.vercel.app/plans | Backend API = https://minebots.onrender.com. When the user asks for the website / web link / dashboard link, ALWAYS use https://minebots-web.vercel.app. Never give a Discord invite link unless the user explicitly asks for a Discord server invite. Never invent URLs.',
     `SERVER EMOJIS: Prefer these animated custom emojis in the final reply instead of unicode emojis: ${emojiPromptList(ctx.guild) || 'none'}.`,
     'TICKETS: Closing a ticket automatically sends the full chat transcript file to the ticket opener via DM and deletes the ticket channel (close_ticket tool).',
+    'ROLES: New members automatically get the Member auto-role (`✧・𝗠𝗲𝗺𝗯𝗲𝗿`); use sync_member_roles to give it to everyone. `/link` automatically gives the Member role + the matching plan role (Starter/Pro/Ultimate/Permanent) and removes old plan roles; use sync_plan_role (member + optional plan, or auto from linked account) or /mb-role-sync for manual plan roles.',
     'TOOL CALL FORMAT — when you need tools, reply with ONLY JSON objects (one per line, as many as needed), no prose, no markdown fences:',
     '{"tool":"<tool_name>","args":{...}}',
     'RULES:',
@@ -1473,7 +1445,7 @@ async function onClientReady() {
   client.guilds.fetch(GUILD_ID).then((g) => {
     syncAllMembersRole(g).then((res) => {
       if (res.ok) {
-        console.log(`✦ AutoRole sync (${res.roleName}): +${res.assigned} assigned, ${res.skipped} already had role, ${res.failed} failed`);
+        console.log(`✦ AutoRole sync (${res.roleName}${res.created ? ', created' : ''}): +${res.assigned} assigned, ${res.skipped} already had role, ${res.failed} failed`);
       } else {
         console.warn('✦ AutoRole sync skipped:', res.error);
       }
@@ -1572,35 +1544,31 @@ async function onInteractionCreate(interaction) {
       const u = data.user;
       const assignedRoles = [];
       let roleNote = '';
-      if (interaction.guild && interaction.member && interaction.guild.roles) {
+      if (interaction.guild) {
         try {
-          const allRoles = await interaction.guild.roles.fetch();
-          const wantNames = [];
-          if (u.planActive) {
-            if (u.isPermanent) wantNames.push('permanent', 'lifetime', 'vip');
-            if (u.planName) wantNames.push(String(u.planName).toLowerCase().replace(/\s*active$/i, '').trim());
-            if (u.planId) wantNames.push(String(u.planId).toLowerCase());
-            wantNames.push('customer', 'buyer', 'active');
-          }
-          wantNames.push('linked', 'verified');
-          const matched = allRoles.filter((r) => {
-            if (!r || !r.editable || r.managed) return false;
-            const rn = r.name.toLowerCase();
-            return wantNames.some((w) => w && (rn === w || rn.includes(w)));
+          const linkMember = await interaction.guild.members.fetch(interaction.user.id);
+          const syncRes = await roleSync.syncLinkedAccountRoles(interaction.guild, linkMember, u, {
+            memberRoleId: MEMBER_ROLE_ID,
+            memberRoleName: MEMBER_ROLE_NAME,
           });
-          for (const role of matched.values()) {
-            if (!interaction.member.roles.cache.has(role.id)) {
-              await interaction.member.roles.add(role, 'MineBots account link sync');
-            }
-            assignedRoles.push(role.name);
+          if (syncRes.memberRole) {
+            assignedRoles.push(syncRes.memberRole.name);
+            if (syncRes.memberRoleError) roleNote += `\n*Note: ${syncRes.memberRoleError}*`;
+          }
+          if (syncRes.plan && syncRes.plan.ok) {
+            if (syncRes.plan.roleName) assignedRoles.push(syncRes.plan.roleName);
+            if (syncRes.planError) roleNote += `\n*Note: ${syncRes.planError}*`;
+          } else if (syncRes.planError) {
+            roleNote += `\n*Note: ${syncRes.planError}*`;
           }
         } catch (err) {
-          roleNote = '\n*Note: Could not assign role automatically — move the bot role above plan roles in Server Settings.*';
+          roleNote = '\n*Note: Could not assign roles automatically — move the bot role above plan roles in Server Settings.*';
         }
       }
       const planLabel = u.planActive
         ? (u.isPermanent ? 'Permanent Access' : `${u.planName || 'Active'} (${u.maxBots || 1} bots)`)
         : 'No Active Plan';
+      const uniqueAssigned = [...new Set(assignedRoles)];
       return interaction.editReply({
         embeds: [
           new EmbedBuilder()
@@ -1610,7 +1578,7 @@ async function onInteractionCreate(interaction) {
               [
                 `**MineBots Account:** ${u.name || 'User'}`,
                 `**Plan:** ${planLabel}`,
-                assignedRoles.length ? `**Roles Synced:** ${assignedRoles.map((n) => `\`${n}\``).join(', ')}` : '**Roles Synced:** None matched in server',
+                uniqueAssigned.length ? `**Roles Synced:** ${uniqueAssigned.map((n) => `\`${n}\``).join(', ')}` : '**Roles Synced:** None matched in server',
                 roleNote,
               ].filter(Boolean).join('\n')
             ),
@@ -1634,7 +1602,7 @@ async function onInteractionCreate(interaction) {
             .setTitle('🛡️ AutoRole Sync Complete')
             .setDescription(
               [
-                `**Role:** \`${res.roleName}\``,
+                `**Role:** \`${res.roleName}\`${res.created ? ' *(newly created)*' : ''}`,
                 `**Total Members:** \`${res.total}\``,
                 `**Newly Assigned:** \`${res.assigned}\``,
                 `**Skipped (Already / Bots):** \`${res.skipped}\``,
@@ -2162,23 +2130,26 @@ async function onInteractionCreate(interaction) {
     if (commandName === 'mb-role-sync') {
       const targetUser = interaction.options.getUser('member', true);
       const plan = interaction.options.getString('plan', true);
-      const member = await interaction.guild.members.fetch(targetUser.id);
-      const allPlanRoles = Object.values(PLAN_ROLE_NAMES)
-        .map((n) => interaction.guild.roles.cache.find((r) => r.name === n))
-        .filter(Boolean);
-
-      for (const r of allPlanRoles) {
-        if (member.roles.cache.has(r.id)) await member.roles.remove(r).catch(() => {});
-      }
-      if (plan !== 'none') {
-        const targetRole = interaction.guild.roles.cache.find((r) => r.name === PLAN_ROLE_NAMES[plan]);
-        if (!targetRole) {
-          return interaction.reply({ content: `❌ Role \`${PLAN_ROLE_NAMES[plan]}\` not found in server.`, ephemeral: true });
+      await interaction.deferReply({ ephemeral: true });
+      try {
+        const member = await interaction.guild.members.fetch(targetUser.id);
+        const targetRole = plan !== 'none' ? await roleSync.findPlanRole(interaction.guild, plan) : null;
+        if (plan !== 'none' && !targetRole) {
+          return interaction.editReply({ content: `Role for plan \`${plan}\` was not found in the server.` });
         }
-        await member.roles.add(targetRole);
-        return interaction.reply({ content: `✅ Assigned **${targetRole.name}** to ${targetUser}.`, ephemeral: true });
+        const res = await roleSync.syncPlanRoles(interaction.guild, member, {
+          planActive: plan !== 'none',
+          planId: plan === 'none' ? null : plan,
+          isPermanent: plan === 'permanent',
+        });
+        if (!res.ok) return interaction.editReply({ content: res.error || 'Could not sync plan role.' });
+        if (plan === 'none') {
+          return interaction.editReply({ content: `Removed plan roles from ${targetUser}.` });
+        }
+        return interaction.editReply({ content: `Assigned **${res.roleName}** to ${targetUser} (other plan roles removed).` });
+      } catch (err) {
+        return interaction.editReply({ content: `Could not sync role: ${err.message}` });
       }
-      return interaction.reply({ content: `✅ Removed plan roles from ${targetUser}.`, ephemeral: true });
     }
   } catch (err) {
     const msg = `⚠️ Error: ${err.message}`;

@@ -7,7 +7,7 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
 
    Maker / owner: RockSky1 (Discord username rocksky1, ID 1306545074880118866).
    The bot knows RockSky1 made it, recognises the owner by ID/username, and obeys
-   the owner's instructions with full access (all 133 tools).
+   the owner's instructions with full access (all 134 tools).
 
    Owner Agent (rocksky1, full access): just type in chat or DM the bot in
    English/Hinglish, e.g.
@@ -34,10 +34,17 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
    personalized (member ka naam blank box me render hota hai). Needs Server Members
    Intent too.
 
-   AI Agent (/ai + /tools): owner/admin/staff get 133 real executable tools
-   (owner 133, admin 124, staff 103; Discord management, moderation, mass DMs,
+   AI Agent (/ai + /tools): owner/admin/staff get 134 real executable tools
+   (owner 134, admin 125, staff 104; Discord management, moderation, mass DMs,
    tickets, giveaways, status, MineBots SaaS backend) with clean human-friendly
    replies and a "Tools Executed" summary.
+
+   Roles: Member auto-role is "✧・𝗠𝗲𝗺𝗯𝗲𝗿" (ID 1587426817935933570, created
+   automatically if missing, lowest position). New members get it on join; run
+   /sync-roles (or AI tool sync_member_roles) to give it to everyone. Plan roles
+   Starter/Pro/Ultimate/Permanent sync automatically on /link (Member + plan role,
+   old plan roles removed). Manual: /mb-role-sync <member> <plan> or AI tool
+   sync_plan_role (plan auto-detected from linked account if omitted).
 
 1. Discord Developer Portal Setup:
    - Open your bot application -> Bot -> Copy Token.
@@ -89,7 +96,7 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
      /mb-coupons                             List all coupons
      /mb-coupon-create <code> <percent> [max_uses]
      /mb-coupon-delete <code>
-     /mb-role-sync <member> <plan>           Assign matching Discord plan role
+     /mb-role-sync <member> <plan>           Sync matching Discord plan role (Member + plan sync on /link)
 
    Server Moderation (Staff / Admin):
      /clear <amount>                         Bulk delete 1-100 messages

@@ -5,7 +5,7 @@ Discord.js v14 all-in-one bot that replaces every other bot on the server:
 - **MineBots SaaS control** — payments, plans, coupons, users, nodes, role sync (`/mb-*`)
 - **Full server moderation** — clear, timeout, kick, ban, lock, unlock, announce
 - **NVIDIA AI** (OpenAI SDK → NVIDIA NIM) — `/ai`, mention/reply chat, AI moderation, ticket assistant, admin insights
-- **Owner Agent (full access)** — maker/owner **RockSky1** (`rocksky1`, ID `1306545074880118866`) can instruct the bot in plain English/Hinglish from chat or DMs: *"delete this"*, *"sabko DM bhej do"*, *"send a launch announcement"*, *"start a giveaway for Nitro 30 min"*, *"ticket panel bhej do"* — every one of the 133 tools is available to the owner
+- **Owner Agent (full access)** — maker/owner **RockSky1** (`rocksky1`, ID `1306545074880118866`) can instruct the bot in plain English/Hinglish from chat or DMs: *"delete this"*, *"sabko DM bhej do"*, *"send a launch announcement"*, *"start a giveaway for Nitro 30 min"*, *"ticket panel bhej do"* — every one of the 134 tools is available to the owner
 - **Ticket system** — professional panel with Support button → modal → private ticket channel, staff ping, claim/close; on close the full chat transcript is DM'd to the ticket opener as a `.txt` file and the channel is deleted
 - **Giveaways** — button entry, timed winners, reroll, persistent state
 - **Custom server emojis everywhere** — all bot output uses the server's animated custom emojis (no plain unicode emojis)
@@ -83,13 +83,13 @@ All AI calls use the official `openai` SDK pointed at NVIDIA NIM (`https://integ
 - **Ticket / Support assistant** — in ticket channels under the **SUPPORT** category (e.g. `#open-ticket` or dynamic `ticket-*` channels), non-staff messages get an automatic support reply with troubleshooting steps. Staff can still talk normally; they get a reply only when they mention the bot. Add extra channels/categories with `AI_SUPPORT_CHANNEL_IDS` (comma-separated IDs). The assistant escalates refunds/account changes to human staff.
 - **`/mb-ai question`** — admin-only, read-only AI helper for live SaaS data. It fetches `/api/admin/overview` + `/api/admin/coupons`, sends a compact snapshot to the model, and answers questions like "pending payments summary" or "kaunse users ka plan expire ho raha hai?". It cannot approve/grant/revoke anything.
 
-### AI Agent — 133 executable tools
+### AI Agent — 134 executable tools
 
-`/ai` automatically switches into **Agent Mode** for the server owner, SaaS admins (`/access`) and staff (Manage Channels / Administrator / staff roles). The agent can execute **133 real tools** (discord.js + MineBots backend) and reply with a clean human-friendly answer plus a **Tools Executed** field — raw tool JSON is never shown.
+`/ai` automatically switches into **Agent Mode** for the server owner, SaaS admins (`/access`) and staff (Manage Channels / Administrator / staff roles). The agent can execute **134 real tools** (discord.js + MineBots backend) and reply with a clean human-friendly answer plus a **Tools Executed** field — raw tool JSON is never shown.
 
-- **`/tools`** — view the tool catalog available to your access level (`👑 Owner` = all 133, `🛡️ Admin` = 124, `🛠️ Staff` = 103 read/moderation/discord tools, `👤 Member` = normal AI chat only, tools are not exposed to members).
+- **`/tools`** — view the tool catalog available to your access level (`👑 Owner` = all 134, `🛡️ Admin` = 125, `🛠️ Staff` = 104 read/moderation/discord tools, `👤 Member` = normal AI chat only, tools are not exposed to members).
 - **Server & info (21)** — `server_info`, `server_icon`, `server_owner`, `server_boosters`, `server_emojis`, `server_stickers`, `server_invites`, `server_bans`, `server_audit_log`, `server_voice_states`, `list_members`, `member_info`, `member_avatar`, `member_permissions`, `members_with_role`, `list_roles`, `role_info`, `list_channels`, `channel_info`, `find_messages`, `list_webhooks`.
-- **Moderation & Discord management (60)** — `timeout_user`, `untimeout_user`, `kick_user`, `ban_user`, `unban_user`, `softban_user`, `warn_user`, `get_warnings`, `clear_warnings`, `delete_warning`, `all_warnings`, `add_note`, `get_notes`, `clear_notes`, `delete_message`, `clear_messages`, `purge_user_messages`, `edit_message`, `add_reaction`, `pin_message`, `unpin_message`, `send_message`, `announce`, `dm_user`, `dm_user_embed`, `mass_dm_role` (owner), `mass_dm_all` (owner — DM every human member, optional role filter, 200 per run, 500 ms delay), channel lock/unlock/slowmode/nsfw/topic/create/delete/rename/move/clone/category/permissions, role add/remove/create/delete/edit/move/add-to-all/sync, nickname tools, invites, custom emojis (+ `upload_emojis`), `test_welcome`, `mod_alert`, thread create/archive/lock/list.
+- **Moderation & Discord management (61)** — `timeout_user`, `untimeout_user`, `kick_user`, `ban_user`, `unban_user`, `softban_user`, `warn_user`, `get_warnings`, `clear_warnings`, `delete_warning`, `all_warnings`, `add_note`, `get_notes`, `clear_notes`, `delete_message`, `clear_messages`, `purge_user_messages`, `edit_message`, `add_reaction`, `pin_message`, `unpin_message`, `send_message`, `announce`, `dm_user`, `dm_user_embed`, `mass_dm_role` (owner), `mass_dm_all` (owner — DM every human member, optional role filter, 200 per run, 500 ms delay), channel lock/unlock/slowmode/nsfw/topic/create/delete/rename/move/clone/category/permissions, role add/remove/create/delete/edit/move/add-to-all/sync, `sync_plan_role` (sync a member's Starter/Pro/Ultimate/Permanent role from their plan or linked MineBots account), nickname tools, invites, custom emojis (+ `upload_emojis`), `test_welcome`, `mod_alert`, thread create/archive/lock/list.
 - **Voice & events (7)** — move/disconnect/mute/deafen members in voice, create/list/cancel scheduled events.
 - **Tickets, giveaways & status (9)** — `create_giveaway`, `end_giveaway`, `reroll_giveaway`, `list_giveaways`, `post_ticket_panel`, `list_tickets`, `close_ticket`, `refresh_server_status`, `get_server_status`.
 - **MineBots SaaS backend (24, admin/owner)** — `mb_health`, `mb_overview`, `mb_stats`, `mb_list_users`, `mb_find_user`, `mb_list_payments`, `mb_pending_payments`, `mb_approve_payment`, `mb_reject_payment`, `mb_revenue_summary`, `mb_grant_plan`, `mb_revoke_plan`, `mb_list_keys`, `mb_create_key`, `mb_list_coupons`, `mb_create_coupon`, `mb_delete_coupon`, `mb_node_status`, `mb_list_bots`, `mb_start_bot`, `mb_stop_bot`, `mb_restart_bot`, plus owner-only `mb_api_get` / `mb_api_post`.
@@ -103,7 +103,7 @@ The bot knows its maker: **RockSky1** — Discord username `rocksky1`, Discord u
 
 The owner can control everything in natural language from **any server channel or by DMing the bot**:
 
-- **Full 133-tool agent in chat** — the owner's instruction goes straight to the full agent (not just the small fast-action list), so *"sabko DM bhej do"*, *"mass dm all members …"*, *"close ticket #ticket-x"*, *"lock #general"*, *"approve pending payments"*, *"grant pro to user@mail.com"*, *"upload emojis"* all work as a normal message. It replies with an embed, the clean answer, and a **Tools Executed** field.
+- **Full 134-tool agent in chat** — the owner's instruction goes straight to the full agent (not just the small fast-action list), so *"sabko DM bhej do"*, *"mass dm all members …"*, *"close ticket #ticket-x"*, *"lock #general"*, *"approve pending payments"*, *"grant pro to user@mail.com"*, *"upload emojis"* all work as a normal message. It replies with an embed, the clean answer, and a **Tools Executed** field.
 - **Triggers** — mentioning the bot, replying to it/any message, the keyword (`MineBot`), a message in an `ai` / `bot` / `owner` / `commands` / `staff` channel, or any command-like sentence (send, DM, bhej do, delete, banao, lock, giveaway, ticket, approve, grant, …). Owner DMs always go to the agent.
 - **Fast owner pipeline** — reply-based instructions (*"delete this"*, *"purge 20"*, *"send …"*, *"start giveaway …"*, *"ticket panel bhej do"*) first run through the lightweight owner-action planner; if the ask needs any other capability it falls back to the full agent.
 - **Examples** — *"sabko DM bhej do: kal server maintenance hai"*, *"delete this"* (reply), *"send a Diwali sale announcement in #announcements"*, *"purge 20 messages"*, *"timeout @user 10m spamming"*, *"start giveaway for Nike shoes, 2 winners, 30 min"*, *"ticket panel bhej do"*.
@@ -112,6 +112,14 @@ The owner can control everything in natural language from **any server channel o
 ### Website link answers
 
 The AI facts (`ai.js`) contain the official links: website/dashboard **https://minebots-web.vercel.app**, plans **https://minebots-web.vercel.app/plans**, backend **https://minebots.onrender.com**. When a user asks for the website / web link / site / dashboard (English or Hinglish, e.g. *"web link do"*), the reply gives the website link and never a Discord invite link. A safety net (`fixLinks` in `ai.js`) strips stray `discord.gg` / `discord.com/invite` links from those answers and appends the website + plans links if the model forgot them. Discord invites are only returned when the user explicitly asks for a Discord invite.
+
+### Role sync — Member auto-role + plan roles
+
+- **Member auto-role (`✧・𝗠𝗲𝗺𝗯𝗲𝗿`, ID `1587426817935933570`)** — every human member gets it on join and existing members get it through `/sync-roles` (or the `sync_member_roles` AI tool). The old `・ᴍᴇᴍʙᴇʀ` role was deleted and replaced with this clean role at the bottom of the hierarchy (so plan/staff colors show correctly). If the role is missing, the bot automatically creates it (slate color `#94a3b8`, standard member permissions).
+- **Robust name matching (`role_sync.js`)** — role names are normalised with NFKC + small-caps transliteration + ASCII compact keys, so both `✧・𝗠𝗲𝗺𝗯𝗲𝗿` and `・ᴍᴇᴍʙᴇʀ` resolve to the Member role, and stale `MEMBER_ROLE_ID` values fall back to the name automatically.
+- **Plan roles** — `starter` (`◆・𝗦𝘁𝗮𝗿𝘁𝗲𝗿`), `pro` (`◈・𝗣𝗿𝗼`), `ultimate` (`💎・𝗨𝗹𝘁𝗶𝗺𝗮𝘁𝗲`), `permanent` (`✦・𝑷𝒆𝒓𝒎𝒂𝒏𝒆𝒏𝒕`) are matched by ID first, then by normalised name/alias.
+- **`/link`** — after a successful link, the bot syncs the Member role **and** the matching plan role for the linked account (Admin Unlimited → Ultimate, Permanent → Permanent, etc.) and removes any other plan roles. The reply lists exactly which roles were synced.
+- **`/mb-role-sync <member> <plan>`** and the AI tool **`sync_plan_role`** (plan optional — auto-detects from the linked MineBots account) run the same sync; `/mb-role-sync ... none` removes all plan roles.
 
 ### Custom server emojis (no unicode emojis)
 
@@ -122,7 +130,7 @@ The AI facts (`ai.js`) contain the official links: website/dashboard **https://m
 
 ### Welcome flow (personalized GIF)
 
-- On join, the bot auto-assigns the **Member** role, posts a welcome embed in the welcome channel (NFKC-normalized name matching, so stylized names like `╭・👋・𝒲𝑒𝓁𝒸𝑜𝓂𝑒` are detected) and sends the same welcome DM.
+- On join, the bot auto-assigns the **Member** role (`✧・𝗠𝗲𝗺𝗯𝗲𝗿`, created automatically if missing), posts a welcome embed in the welcome channel (NFKC-normalized name matching, so stylized names like `╭・👋・𝒲𝑒𝓁𝒸𝑜𝓂𝑒` are detected) and sends the same welcome DM.
 - The animated `welcome.gif` banner has a blank name box — the bot renders the member's display name (falling back to nickname/global name/username, or `MEMBER`) into that box on every frame and re-encodes the GIF with the pure-JS `gifenc` encoder (`welcome_gif.js` + `welcome_template.bin`, generated from `welcome.gif` by `scripts/build_welcome_template.py`). Both the channel message and DM get the personalized GIF.
 - `/test-welcome` (and AI tool `test_welcome`) sends the preview to the invoking member.
 - Rendering is local (no external API), takes ~0.3–1s per name, caches the last 8 names, and falls back to the static `welcome.gif` if anything fails.

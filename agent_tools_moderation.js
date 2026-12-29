@@ -610,8 +610,45 @@ function register(add, h) {
     },
     { ownerOnly: true });
 
-  add('sync_member_roles', C, 'Give the Member auto-role to all existing human members in the server.',
+  add('sync_member_roles', C, 'Give the Member auto-role to all existing human members in the server (creates the Member role if missing).',
     {}, async (ctx) => h.syncAllMembersRole(ctx.guild));
+
+  add('sync_plan_role', C, 'Sync a member\'s MineBots plan role (Starter/Pro/Ultimate/Permanent) and remove other plan roles. Omit plan to auto-detect from their linked MineBots account.',
+    { user: 'user id/name/mention', plan: 'optional: auto|starter|pro|ultimate|permanent|none' },
+    async (ctx, a) => {
+      if (!h.roleSync) return { ok: false, error: 'Role sync module unavailable.' };
+      const m = await findMember(ctx.guild, a.user);
+      if (!m) return { ok: false, error: 'Member not found.' };
+      const rawPlan = String(a.plan || 'auto').trim().toLowerCase();
+      let user;
+      if (!rawPlan || rawPlan === 'auto' || rawPlan === 'linked' || rawPlan === 'detect') {
+        const ov = await h.apiRequest('/api/admin/overview');
+        const users = Array.isArray(ov.users) ? ov.users : [];
+        const linked = users.find((u) => String(u.discordId || '') === m.id);
+        if (!linked) {
+          return { ok: false, error: `No linked MineBots account found for ${m.user.username}. Ask them to run /link with a code from their MineBots profile, or pass the plan explicitly.` };
+        }
+        user = linked;
+      } else {
+        const key = rawPlan === 'none' ? null : h.roleSync.resolvePlanKey(rawPlan);
+        if (rawPlan !== 'none' && !key) return { ok: false, error: 'Unknown plan. Use auto, starter, pro, ultimate, permanent or none.' };
+        user = { planActive: Boolean(key), planId: key, isPermanent: key === 'permanent' };
+      }
+      const res = await h.roleSync.syncPlanRoles(ctx.guild, m, user);
+      if (!res.ok) return { ok: false, error: res.error || 'Plan role sync failed.' };
+      const removedNote = res.removed && res.removed.length ? `, removed: ${res.removed.join(', ')}` : '';
+      return {
+        ok: true,
+        user: m.user.username,
+        plan: res.planKey,
+        role: res.roleName,
+        added: res.added,
+        removed: res.removed || [],
+        summary: res.roleName
+          ? `Synced plan role "${res.roleName}" for ${m.user.username}${res.added ? ' (assigned)' : ''}${removedNote}`
+          : `Removed all plan roles from ${m.user.username}`,
+      };
+    });
 
   add('set_nickname', C, 'Change a member server nickname.',
     { user: 'user id/name/mention', nickname: 'new nickname' },

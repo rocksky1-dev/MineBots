@@ -17,6 +17,7 @@ function createAgentTools({
   findWelcomeChannel,
   syncAllMembersRole,
   sendWelcomeFlow,
+  roleSync,
   getModLogChannel,
   getExtras,
   emojisDir,
@@ -54,11 +55,13 @@ function createAgentTools({
   };
   const normalize = (s) => {
     try {
-      return String(s || '').normalize('NFKC').toLowerCase().trim();
+      const base = String(s || '').normalize('NFKC').toLowerCase().trim();
+      return base;
     } catch {
       return String(s || '').toLowerCase().trim();
     }
   };
+  const compactName = (s) => (roleSync && roleSync.compactKey ? roleSync.compactKey(s) : normalize(s).replace(/[^a-z0-9]+/g, ''));
   const errMsg = (err) => (err && err.message ? err.message : String(err));
   const getClient = (ctx) => (ctx && (ctx.client || (ctx.guild && ctx.guild.client))) || null;
 
@@ -145,10 +148,12 @@ function createAgentTools({
     if (all.has(raw)) return all.get(raw);
     const q = normalize(raw);
     const list = [...all.values()].filter((r) => r && r.name);
+    const qCompact = compactName(q);
     return (
       list.find((r) => normalize(r.name) === q) ||
+      list.find((r) => compactName(r.name) === qCompact) ||
       list.find((r) => normalize(r.name).includes(q)) ||
-      list.find((r) => normalize(r.name).replace(/[^a-z0-9]/g, '').includes(q.replace(/[^a-z0-9]/g, '') || '\u0000')) ||
+      list.find((r) => compactName(r.name).includes(qCompact || '\u0000')) ||
       null
     );
   };
@@ -184,7 +189,7 @@ function createAgentTools({
   const h = {
     fs, path, crypto, EmbedBuilder, PermissionFlagsBits, ChannelType,
     GuildScheduledEventPrivacyLevel, GuildScheduledEventEntityType,
-    apiRequest, findMemberRole, findWelcomeChannel, syncAllMembersRole, sendWelcomeFlow,
+    apiRequest, findMemberRole, findWelcomeChannel, syncAllMembersRole, sendWelcomeFlow, roleSync,
     getModLogChannel, getExtras, emojisDir, dataDir,
     warnings, notes, memory, saveMemory,
     clamp, normalize, errMsg, getClient, resolveColor, resolvePermKey, permNameList, resolvePermOverwrites,

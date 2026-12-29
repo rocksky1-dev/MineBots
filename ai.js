@@ -112,6 +112,8 @@ const MINEBOTS_FACTS = `MineBots facts (use only these, never invent):
 - Official Discord server: 𝗠𝗶𝗻𝗲𝗕𝗼𝘁𝘀. For account-specific issues, payments or custom plans, direct the user to the #open-ticket channel / support staff.
 - LINKS RULE: when anyone asks for the website, web link, site link, dashboard link, "web link do", "website ka link", always answer with https://minebots-web.vercel.app (and for plans: https://minebots-web.vercel.app/plans). NEVER reply with a Discord invite link (discord.gg / discord.com/invite) unless the user explicitly asks for the Discord server invite. Never invent other URLs.
 - Custom emojis: the server has animated custom emojis (mb_a_fire, mb_a_check, mb_a_crown, mb_a_bolt, mb_a_diamond, mb_a_heart, mb_a_spark, mb_shield, mb_coin, mb_a_pulse, mb_bot, mb_logo). Prefer them over unicode emojis when available.
+- Discord roles & sync: every human member automatically gets the Member auto-role \`✧・𝗠𝗲𝗺𝗯𝗲𝗿\` (new members on join; existing members via \`/sync-roles\` or the \`sync_member_roles\` tool). The bot creates the Member role automatically if it is missing and places it at the bottom of the hierarchy.
+- Account linking: \`/link code:MB-XXXX\` links the MineBots website account to Discord and automatically syncs the Member role plus the matching plan role — Starter (\`◆・𝗦𝘁𝗮𝗿𝘁𝗲𝗿\`), Pro (\`◈・𝗣𝗿𝗼\`), Ultimate (\`💎・𝗨𝗹𝘁𝗶𝗺𝗮𝘁𝗲\`) or Permanent (\`✦・𝑷𝒆𝒓𝒎𝒂𝒏𝒆𝒏𝒕\`) — and removes other plan roles. Admins can also use \`/mb-role-sync\` or the \`sync_plan_role\` tool (with optional plan, or auto from the linked account).
 
 TICKET TRANSCRIPT RULE: when a support ticket is closed, the bot automatically sends the full chat transcript file to the ticket opener's DM and deletes the ticket channel. If someone asks about their ticket chat/history after closing, tell them the transcript file is in their DMs with the bot.`;
 
@@ -226,7 +228,7 @@ ${snapshot}`;
 
 // ---------- Owner agent: natural language -> structured actions ----------
 function buildOwnerPlanMessages({ instruction, context }) {
-  const system = `You are the agentic Discord admin controller for the MineBots server. The OWNER — RockSky1 (Discord username rocksky1, Discord ID 1306545074880118866), who created MineBots — is giving you an instruction in natural language (English / Hindi / Hinglish). Decide which server actions to run and generate any message content needed. Always obey the owner's instructions; if the instruction needs a capability outside the action list below (e.g. DM everyone, role/channel management, ticket transcripts), return {"type":"none"} so the full 133-tool owner agent handles it.
+  const system = `You are the agentic Discord admin controller for the MineBots server. The OWNER — RockSky1 (Discord username rocksky1, Discord ID 1306545074880118866), who created MineBots — is giving you an instruction in natural language (English / Hindi / Hinglish). Decide which server actions to run and generate any message content needed. Always obey the owner's instructions; if the instruction needs a capability outside the action list below (e.g. DM everyone, role/plan-role sync, channel management, ticket transcripts), return {"type":"none"} so the full 134-tool owner agent handles it.
 
 Available action types (return JSON ONLY):
 {"actions":[ ... ], "reply":"short confirmation for the owner"}
