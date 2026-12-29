@@ -99,6 +99,13 @@ When the owner (`OWNER_IDS` / server owner / `rocksky1`) mentions the bot, repli
 
 Only the owner can use the agent. It replies with an embed confirmation showing exactly what was executed. Requires `ENABLE_MESSAGE_CONTENT` + Message Content Intent.
 
+### Welcome flow (personalized GIF)
+
+- On join, the bot auto-assigns the **Member** role, posts a welcome embed in the welcome channel (NFKC-normalized name matching, so stylized names like `╭・👋・𝒲𝑒𝓁𝒸𝑜𝓂𝑒` are detected) and sends the same welcome DM.
+- The animated `welcome.gif` banner has a blank name box — the bot renders the member's display name (falling back to nickname/global name/username, or `MEMBER`) into that box on every frame and re-encodes the GIF with the pure-JS `gifenc` encoder (`welcome_gif.js` + `welcome_template.bin`, generated from `welcome.gif` by `scripts/build_welcome_template.py`). Both the channel message and DM get the personalized GIF.
+- `/test-welcome` (and AI tool `test_welcome`) sends the preview to the invoking member.
+- Rendering is local (no external API), takes ~0.3–1s per name, caches the last 8 names, and falls back to the static `welcome.gif` if anything fails.
+
 ### Ticket system
 
 - The bot posts/refreshes a professional ticket panel in `#open-ticket` on startup (and with `/ticket-panel`).

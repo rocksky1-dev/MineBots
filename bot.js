@@ -49,6 +49,7 @@ const {
   splitMessage,
 } = require('./ai.js');
 const { createExtras } = require('./extras.js');
+const { buildWelcomeAttachment } = require('./welcome_gif.js');
 const { createAgentTools } = require('./agent_tools.js');
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
@@ -797,7 +798,14 @@ const MESSAGE_INTENTS = ENABLE_MESSAGE_CONTENT
   ? [...BASE_INTENTS, GatewayIntentBits.MessageContent]
   : BASE_INTENTS;
 
-function makeWelcomeAttachment() {
+function makeWelcomeAttachment(member) {
+  // Personalized GIF: member's name is rendered into the blank box of the banner.
+  try {
+    const att = buildWelcomeAttachment(member);
+    if (att && att.buffer) return new AttachmentBuilder(att.buffer, { name: att.name || 'welcome.gif' });
+  } catch (err) {
+    console.warn('[WelcomeGIF] falling back to static welcome.gif:', err.message);
+  }
   if (fs.existsSync(WELCOME_GIF_PATH)) {
     return new AttachmentBuilder(WELCOME_GIF_PATH, { name: 'welcome.gif' });
   }
@@ -909,7 +917,7 @@ async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {
     try {
       const ch = await findWelcomeChannel(member.guild);
       if (ch) {
-        const file = makeWelcomeAttachment();
+        const file = makeWelcomeAttachment(member);
         await ch.send({
           content: `✨ **Welcome <@${member.id}>!** 🎉`,
           embeds: [buildWelcomeEmbed(member, false)],
@@ -926,7 +934,7 @@ async function sendWelcomeFlow(member, { sendDm = true, sendChannel = true } = {
   }
   if (sendDm && !member.user.bot) {
     try {
-      const file = makeWelcomeAttachment();
+      const file = makeWelcomeAttachment(member);
       await member.send({
         content: `🚀 **Welcome to MineBots, ${member.user.username}!**`,
         embeds: [buildWelcomeEmbed(member, true)],

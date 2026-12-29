@@ -14,6 +14,9 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
    Tickets: panel in #open-ticket -> Open Support Ticket button -> private staff channel
    Giveaways: /giveaway start|end|reroll|list
 
+   Welcome: join par auto Member role + welcome channel post + DM, with the welcome GIF
+   personalized (member ka naam blank box me render hota hai).
+
    AI Agent (/ai + /tools): owner/admin/staff get 132 real executable tools
    (Discord server management, moderation, tickets, giveaways, status, MineBots SaaS
    backend) with clean human-friendly replies and a "Tools Executed" summary.
