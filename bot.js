@@ -38,6 +38,8 @@ const {
   ChannelType,
   AttachmentBuilder,
   ActivityType,
+  GuildScheduledEventPrivacyLevel,
+  GuildScheduledEventEntityType,
 } = require('discord.js');
 const {
   chatCompletion,
@@ -567,6 +569,10 @@ function buildCommands() {
       .addBooleanOption((o) => o.setName('private').setDescription('Only show the answer to you')),
 
     new SlashCommandBuilder()
+      .setName('tools')
+      .setDescription('View the MineBots AI Agent tool catalog & your access level'),
+
+    new SlashCommandBuilder()
       .setName('ticket-panel')
       .setDescription('[Admin] Post or refresh the Support ticket panel with button'),
 
@@ -798,13 +804,18 @@ function makeWelcomeAttachment() {
   return null;
 }
 
+// Names are matched with NFKC normalization (normalizeName) so stylized Unicode
+// names like "╭・👋・𝒲𝑒𝓁𝒸𝑜𝓂𝑒" still match "welcome".
 async function findMemberRole(guild) {
   const roles = await guild.roles.fetch();
   if (MEMBER_ROLE_ID && roles.has(MEMBER_ROLE_ID)) return roles.get(MEMBER_ROLE_ID);
-  const target = MEMBER_ROLE_NAME.toLowerCase();
+  const target = normalizeName(MEMBER_ROLE_NAME);
+  const compact = (s) => normalizeName(s).replace(/[^a-z0-9]+/g, '');
+  const targetCompact = compact(target);
   return (
-    roles.find((r) => r && !r.managed && r.name.toLowerCase() === target) ||
-    roles.find((r) => r && !r.managed && r.name.toLowerCase().includes(target)) ||
+    roles.find((r) => r && !r.managed && normalizeName(r.name) === target) ||
+    roles.find((r) => r && !r.managed && compact(r.name) === targetCompact) ||
+    roles.find((r) => r && !r.managed && normalizeName(r.name).includes(target)) ||
     null
   );
 }
@@ -815,9 +826,10 @@ async function findWelcomeChannel(guild) {
     const ch = channels.get(WELCOME_CHANNEL_ID);
     if (ch && ch.isTextBased()) return ch;
   }
+  const text = [...channels.values()].filter((c) => c && c.isTextBased() && c.name);
   return (
-    channels.find((c) => c && c.isTextBased() && c.name && c.name.toLowerCase().includes('welcome')) ||
-    channels.find((c) => c && c.isTextBased() && c.name && c.name.toLowerCase().includes('join')) ||
+    text.find((c) => normalizeName(c.name).includes('welcome')) ||
+    text.find((c) => normalizeName(c.name).includes('join')) ||
     null
   );
 }
@@ -1022,21 +1034,211 @@ const agentTools = createAgentTools({
   syncAllMembersRole,
   sendWelcomeFlow,
   getModLogChannel,
+  getExtras: () => extras,
   emojisDir: path.join(__dirname, 'emojis'),
+  dataDir: path.join(__dirname, 'data'),
   fs,
   path,
   EmbedBuilder,
   PermissionFlagsBits,
   ChannelType,
+  GuildScheduledEventPrivacyLevel,
+  GuildScheduledEventEntityType,
 });
 
+// ---------- AI tool-call parsing (robust, handles multiple JSON objects per reply) ----------
+// Scans text and returns every balanced top-level {...} JSON object (string/escape aware).
+function extractJsonObjects(text) {
+  const src = String(text || '');
+  const out = [];
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] !== '{') { i += 1; continue; }
+    let depth = 0; let inStr = false; let esc = false; let end = -1;
+    for (let j = i; j < src.length; j += 1) {
+      const c = src[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') inStr = true;
+      else if (c === '{') depth += 1;
+      else if (c === '}') {
+        depth -= 1;
+        if (depth === 0) { end = j; break; }
+      }
+    }
+    if (end === -1) break;
+    const chunk = src.slice(i, end + 1);
+    try {
+      const obj = JSON.parse(chunk);
+      if (obj && typeof obj === 'object') out.push(obj);
+      i = end + 1;
+    } catch {
+      i += 1; // not valid JSON from this brace; keep scanning from next char
+    }
+  }
+  return out;
+}
+
+function normalizeToolArgs(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try {
+      const p = JSON.parse(raw);
+      return p && typeof p === 'object' ? p : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+// Accepts {"tool":"x","args":{...}} | {"name":"x","arguments":{...}} | {"tool_calls":[...]} | {"calls":[...]}
+function extractToolCalls(text) {
+  const calls = [];
+  for (const obj of extractJsonObjects(text)) {
+    if (typeof obj.tool === 'string' && obj.tool.trim()) {
+      calls.push({ tool: obj.tool.trim(), args: normalizeToolArgs(obj.args ?? obj.arguments ?? obj.parameters) });
+    } else if (typeof obj.name === 'string' && (obj.args !== undefined || obj.arguments !== undefined) && obj.name.trim()) {
+      calls.push({ tool: obj.name.trim(), args: normalizeToolArgs(obj.args ?? obj.arguments) });
+    }
+    const list = Array.isArray(obj.tool_calls) ? obj.tool_calls : Array.isArray(obj.calls) ? obj.calls : null;
+    if (list) {
+      for (const c of list) {
+        if (!c || typeof c !== 'object') continue;
+        const name = c.tool || c.name || c.function?.name || c.tool_name;
+        if (typeof name === 'string' && name.trim()) {
+          calls.push({ tool: name.trim(), args: normalizeToolArgs(c.args ?? c.arguments ?? c.parameters ?? c.function?.arguments ?? c.input) });
+        }
+      }
+    }
+  }
+  return calls;
+}
+
+// Remove tool-call JSON objects (and empty code fences) from a model reply so users never see raw JSON.
+function stripToolJson(text) {
+  let s = String(text || '');
+  for (let guard = 0; guard < 20; guard += 1) {
+    let removed = false;
+    let i = s.indexOf('{');
+    while (i !== -1) {
+      let depth = 0; let inStr = false; let esc = false; let end = -1;
+      for (let j = i; j < s.length; j += 1) {
+        const c = s[j];
+        if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+        if (c === '"') inStr = true;
+        else if (c === '{') depth += 1;
+        else if (c === '}') { depth -= 1; if (depth === 0) { end = j; break; } }
+      }
+      if (end === -1) break;
+      try {
+        const parsed = JSON.parse(s.slice(i, end + 1));
+        if (parsed && typeof parsed === 'object' && (typeof parsed.tool === 'string' || Array.isArray(parsed.tool_calls) || Array.isArray(parsed.calls))) {
+          s = s.slice(0, i) + s.slice(end + 1);
+          removed = true;
+          break;
+        }
+      } catch {}
+      i = s.indexOf('{', i + 1);
+    }
+    if (!removed) break;
+  }
+  return s
+    .replace(/```(?:json|JSON)?\s*```/g, '')
+    .replace(/^\s*```(?:json|JSON)?\s*/m, '')
+    .replace(/\s*```\s*$/m, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function oneLine(value, max = 110) {
+  const s = String(value === undefined || value === null ? '' : value).replace(/\s+/g, ' ').replace(/`/g, "'").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+// Human-friendly one-line summary of a tool result for the embed's "Tools Executed" field.
+function describeActionResult(name, result) {
+  if (result && result.ok === false) return oneLine(result.error || 'failed');
+  if (result && typeof result.summary === 'string' && result.summary.trim()) return oneLine(result.summary);
+  if (!result || typeof result !== 'object') return '';
+  const parts = [];
+  for (const [k, v] of Object.entries(result)) {
+    if (k === 'ok' || k === 'summary') continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') parts.push(`${k}=${v}`);
+    else if (Array.isArray(v)) parts.push(`${k}×${v.length}`);
+    if (parts.length >= 3) break;
+  }
+  return oneLine(parts.join(' • '), 110);
+}
+
+function compactToolResult(result, max = 2200) {
+  let s;
+  try { s = JSON.stringify(result); } catch { s = String(result); }
+  if (s === undefined) s = '{}';
+  return s.length > max ? `${s.slice(0, max)}…(truncated)` : s;
+}
+
+function buildActionsSummary(actionsDone) {
+  if (!actionsDone.length) return 'Done.';
+  const okCount = actionsDone.filter((a) => a.ok).length;
+  const badCount = actionsDone.length - okCount;
+  const lines = actionsDone.slice(0, 12).map((a) => `${a.ok ? '✅' : '⚠️'} \`${a.name}\`${a.summary ? ` — ${oneLine(a.summary, 120)}` : ''}`);
+  const head = badCount ? `⚠️ **${okCount} action(s) completed, ${badCount} failed**` : `✅ **Done — ${okCount} action(s) completed**`;
+  const tail = actionsDone.length > 12 ? `\n…and ${actionsDone.length - 12} more` : '';
+  return [head, ...lines].join('\n') + tail;
+}
+
+function buildToolsExecutedValue(actionsDone) {
+  return actionsDone
+    .slice(0, 20)
+    .map((a) => `${a.ok ? '✅' : '⚠️'} \`${a.name}\`${a.summary ? ` — ${oneLine(a.summary, 90)}` : ''}`)
+    .join('\n')
+    .slice(0, 1024);
+}
+
+// Clean a model's final answer: remove tool JSON/fences and never return raw JSON-only output.
+function cleanFinalReply(txt) {
+  let clean = stripToolJson(txt);
+  // If the model dumped a raw JSON object/array (e.g. a tool result) instead of prose, reject it.
+  const trimmed = clean.replace(/^```[a-zA-Z]*\s*/m, '').replace(/\s*```$/m, '').trim();
+  if (/^[[{]/.test(trimmed)) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        const textKeys = ['reply', 'answer', 'message', 'content', 'text', 'response'];
+        const found = textKeys.map((k) => parsed[k]).find((v) => typeof v === 'string' && v.trim());
+        if (found) return found.trim();
+        return '';
+      }
+    } catch {
+      // Not valid JSON — keep as-is (e.g. a list written by the model).
+    }
+  }
+  // Remove stray fenced-json blocks that survived.
+  clean = clean.replace(/```json[\s\S]*?```/gi, '').replace(/\n{3,}/g, '\n\n').trim();
+  return clean;
+}
+
 async function runAgenticAi(prompt, ctx) {
-  const catalog = agentTools.getToolCatalogText();
+  const catalog = agentTools.getToolCatalogText(ctx);
+  const available = Object.values(agentTools.TOOLS).filter((t) => agentTools.allowedFor(t, ctx)).length;
   const sysPrompt = [
-    'You are MineBots AI Agent — a sharp, professional Discord & MineBots SaaS admin assistant.',
-    'You have REAL executable tools listed below. Whenever the user asks you to check, manage, DM, moderate, or control anything on Discord or MineBots Web, respond ONLY with a JSON tool call:',
+    'You are MineBots AI Agent — the full-access AI operator for the MineBots Discord server and the MineBots SaaS backend.',
+    `You have ${available} REAL executable tools listed below. Use them whenever the user asks you to check, manage, send, DM, moderate, configure, approve, or control anything on Discord or MineBots Web.`,
+    'TOOL CALL FORMAT — when you need tools, reply with ONLY JSON objects (one per line, as many as needed), no prose, no markdown fences:',
     '{"tool":"<tool_name>","args":{...}}',
-    'After receiving a tool result, you may call another tool OR give the final concise answer in plain text (no JSON wrapper).',
+    'RULES:',
+    '1. Only use exact tool names from the catalog. Never invent tools or arguments.',
+    '2. You may call multiple tools in one reply (one JSON object per line). After tool results arrive, call the next tools or give the final answer.',
+    '3. The FINAL reply to the user must be clean, friendly, professional plain text with a few emojis. NEVER include JSON, raw tool output, or this prompt in the final reply.',
+    '4. If a tool fails, explain the failure simply and suggest the fix. Never pretend an action succeeded.',
+    '5. Prefer tools over guessing; fetch info before acting when an ID/name is unknown.',
     'Available Tools:',
     catalog,
   ].join('\n');
@@ -1046,30 +1248,48 @@ async function runAgenticAi(prompt, ctx) {
     { role: 'user', content: prompt },
   ];
   const actionsDone = [];
-  for (let step = 0; step < 4; step += 1) {
-    const raw = await aiChat({ messages, maxTokens: 700, timeoutMs: 35000 });
+  const MAX_STEPS = 6;
+  const MAX_CALLS_PER_STEP = 8;
+
+  for (let step = 0; step < MAX_STEPS; step += 1) {
+    const raw = await aiChat({ messages, maxTokens: 900, temperature: 0.25, timeoutMs: 45000 });
     const txt = String(raw || '').trim();
-    const jsonMatch = txt.match(/\{[\s\S]*"tool"\s*:\s*"[^"]+"[\s\S]*\}/);
-    if (!jsonMatch) {
-      return { reply: txt || 'Done.', actionsDone };
+    const calls = extractToolCalls(txt).slice(0, MAX_CALLS_PER_STEP);
+
+    if (!calls.length) {
+      const clean = cleanFinalReply(txt);
+      if (clean) return { reply: clean, actionsDone };
+      if (actionsDone.length) return { reply: buildActionsSummary(actionsDone), actionsDone };
+      messages.push({ role: 'user', content: 'Reply to the user now in clean plain text (no JSON, no code blocks).' });
+      continue;
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(jsonMatch[0]);
-    } catch {
-      return { reply: txt, actionsDone };
+
+    messages.push({ role: 'assistant', content: txt.slice(0, 4000) });
+    const stepResults = [];
+    for (const call of calls) {
+      const result = await agentTools.executeTool(call.tool, call.args, ctx);
+      const ok = !(result && result.ok === false);
+      const summary = describeActionResult(call.tool, result);
+      actionsDone.push({ name: call.tool, ok, summary });
+      stepResults.push({ tool: call.tool, args: call.args, result: compactToolResult(result, 1800) });
     }
-    const toolName = String(parsed.tool || '').trim();
-    const toolArgs = parsed.args && typeof parsed.args === 'object' ? parsed.args : {};
-    const result = await agentTools.executeTool(toolName, toolArgs, ctx);
-    actionsDone.push(`${toolName}${result && result.ok === false ? ' (failed)' : ' ✓'}`);
-    messages.push({ role: 'assistant', content: jsonMatch[0] });
     messages.push({
       role: 'user',
-      content: `Tool "${toolName}" result: ${JSON.stringify(result).slice(0, 2200)}\nRespond concisely with the outcome or call the next tool if required.`,
+      content:
+        'Tool results (JSON):\n' +
+        JSON.stringify(stepResults).slice(0, 7000) +
+        '\n\nNow either call the next needed tool(s) as JSON {"tool":"...","args":{...}} OR give the final user-facing answer in clean plain text with emojis (never include JSON or raw tool output).',
     });
   }
-  return { reply: 'Completed requested actions.', actionsDone };
+
+  // Max steps reached: try once more for a clean wrap-up, else build summary ourselves.
+  try {
+    messages.push({ role: 'user', content: 'Summarize what was done for the user in clean plain text with emojis. Do NOT output JSON.' });
+    const finalRaw = await aiChat({ messages, maxTokens: 500, temperature: 0.4, timeoutMs: 30000 });
+    const clean = cleanFinalReply(finalRaw);
+    if (clean) return { reply: clean, actionsDone };
+  } catch {}
+  return { reply: buildActionsSummary(actionsDone), actionsDone };
 }
 
 let _chatScanTimer = null;
@@ -1459,15 +1679,23 @@ async function onInteractionCreate(interaction) {
       }
       await interaction.deferReply({ ephemeral: isPrivate });
       try {
-        const adminMode = isSaaSAdmin(interaction);
+        const owner = isOwner(interaction);
+        const saasAdmin = isSaaSAdmin(interaction);
+        const staff = Boolean(interaction.member && extras.isStaffMember(interaction.member));
+        const agentMode = owner || saasAdmin || staff;
         let answer = '';
         let actionsDone = [];
-        if (adminMode) {
+        if (agentMode) {
           const res = await runAgenticAi(prompt, {
             guild: interaction.guild,
             channel: interaction.channel,
             member: interaction.member,
+            client,
+            actorId: interaction.user.id,
             actorTag: interaction.user.tag || interaction.user.username,
+            isOwner: owner,
+            isAdmin: saasAdmin,
+            isStaff: staff,
           });
           answer = res.reply;
           actionsDone = res.actionsDone || [];
@@ -1484,13 +1712,14 @@ async function onInteractionCreate(interaction) {
           });
         }
         const chunks = splitMessage(answer, 3900);
+        const failed = actionsDone.filter((a) => !a.ok).length;
         const embed = new EmbedBuilder()
-          .setColor(0x1677ff)
-          .setAuthor({ name: adminMode ? 'MineBots AI Agent' : 'MineBots AI', iconURL: client.user.displayAvatarURL() })
-          .setDescription(chunks[0] || 'Done.')
-          .setFooter({ text: 'Powered by MineBots • AI Agent' });
+          .setColor(failed ? 0xf59e0b : 0x1677ff)
+          .setAuthor({ name: agentMode ? 'MineBots AI Agent' : 'MineBots AI', iconURL: client.user.displayAvatarURL() })
+          .setDescription((chunks[0] || 'Done.').slice(0, 4000))
+          .setFooter({ text: agentMode ? `Powered by MineBots • AI Agent • ${actionsDone.length} tool action(s)` : 'Powered by MineBots • AI' });
         if (actionsDone.length) {
-          embed.addFields({ name: 'Tools Executed', value: actionsDone.map((a) => `\`${a}\``).join(' • ').slice(0, 1024) });
+          embed.addFields({ name: 'Tools Executed', value: buildToolsExecutedValue(actionsDone) });
         }
         await interaction.editReply({ embeds: [embed] });
         for (const chunk of chunks.slice(1, 3)) {
@@ -1502,6 +1731,39 @@ async function onInteractionCreate(interaction) {
           content: '⚠️ AI abhi unavailable hai. Thodi der baad try karo ya ticket open karo.',
         });
       }
+      return;
+    }
+
+    if (commandName === 'tools') {
+      await interaction.deferReply({ ephemeral: true });
+      const owner = isOwner(interaction);
+      const saasAdmin = isSaaSAdmin(interaction);
+      const staff = Boolean(interaction.member && extras.isStaffMember(interaction.member));
+      const cats = agentTools.getCategories({ isOwner: owner, isAdmin: saasAdmin, isStaff: staff });
+      const total = Object.values(cats).reduce((n, arr) => n + arr.length, 0);
+      const fields = Object.entries(cats).map(([cat, arr]) => ({
+        name: `${cat} (${arr.length})`,
+        value: arr.map((t) => `\`${t.name}\`${t.ownerOnly ? ' 🔒' : t.adminOnly ? ' 🛡️' : ''}`).join(' ').slice(0, 1024),
+      }));
+      const accessLabel = owner ? '👑 Owner — full access' : saasAdmin ? '🛡️ SaaS Admin' : staff ? '🛠️ Staff' : '👤 Member (chat only)';
+      await interaction.editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x8b5cf6)
+            .setTitle(`🧰 MineBots AI Agent — ${total} Tools`)
+            .setDescription(
+              [
+                `**Your access:** ${accessLabel}`,
+                `**Tools available to you:** \`${agentTools.count}\` total registered`,
+                '🔒 = owner-only • 🛡️ = admin-only',
+                '',
+                'Use them naturally with `/ai`, e.g. `/ai dm @user hello`, `/ai show pending payments`, `/ai lock #general`, `/ai server info`.',
+              ].join('\n')
+            )
+            .addFields(fields.slice(0, 10))
+            .setFooter({ text: 'MineBots AI Agent • Tool Catalog' }),
+        ],
+      });
       return;
     }
 

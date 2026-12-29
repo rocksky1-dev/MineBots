@@ -1347,6 +1347,48 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     }
   };
 
+  const listGiveaways = () => {
+    const all = Object.values(giveaways).filter(Boolean);
+    const slim = (g) => ({
+      id: g.id,
+      prize: g.prize,
+      winners: g.winnerCount,
+      entries: (g.entries || []).length,
+      endsAt: g.endsAt,
+      ended: Boolean(g.ended),
+      endedAt: g.endedAt || null,
+      winnersList: g.winnersList || [],
+      channelId: g.channelId,
+    });
+    return {
+      active: all.filter((g) => !g.ended).map(slim),
+      ended: all.filter((g) => g.ended).slice(-10).map(slim),
+    };
+  };
+
+  const listTickets = () => {
+    const all = Object.entries(tickets).filter(([, t]) => t);
+    const slim = ([channelId, t]) => ({
+      channelId,
+      userTag: t.userTag,
+      userId: t.userId,
+      createdAt: t.createdAt,
+      claimedBy: t.claimedBy || null,
+      closed: Boolean(t.closed),
+      closedAt: t.closedAt || null,
+      issue: String(t.issue || '').slice(0, 160),
+    });
+    return {
+      open: all.filter(([, t]) => !t.closed).map(slim),
+      closed: all.filter(([, t]) => t.closed).slice(-15).map(slim),
+    };
+  };
+
+  const getStatusData = async (guild) => {
+    const g = guild || (await client().guilds.fetch(guildId));
+    return collectStatus(g);
+  };
+
   return {
     handleButton,
     handleModal,
@@ -1356,10 +1398,15 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
     postTicketPanel,
     createGiveaway,
     endGiveaway,
+    rerollGiveaway,
+    listGiveaways,
+    closeTicket,
+    listTickets,
     isStaffMember,
     isOwnerMember,
     refreshStatus,
     getStatusEmbed,
+    getStatusData,
   };
 }
 

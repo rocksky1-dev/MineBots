@@ -1,10 +1,15 @@
 'use strict';
 
 /**
- * MineBots Agentic Tool Registry
- * Real executable tools for Discord server management, moderation,
- * MineBots Web/SaaS backend control, DM messaging, and mod-alert reporting.
+ * MineBots Agentic Tool Registry (core).
+ * Loads 100+ real executable tools from the sibling agent_tools_*.js modules.
+ * Every tool is a real discord.js / backend call. Permission flags:
+ *   ownerOnly -> only the bot/server owner (rocksky1) can execute
+ *   adminOnly -> owner + /access bot admins (SaaS tools)
+ * Raw tool JSON is never shown to Discord users (see bot.js runAgenticAi).
  */
+
+const crypto = require('crypto');
 
 function createAgentTools({
   apiRequest,
@@ -13,14 +18,89 @@ function createAgentTools({
   syncAllMembersRole,
   sendWelcomeFlow,
   getModLogChannel,
+  getExtras,
   emojisDir,
+  dataDir,
   fs,
   path,
   EmbedBuilder,
   PermissionFlagsBits,
   ChannelType,
+  GuildScheduledEventPrivacyLevel,
+  GuildScheduledEventEntityType,
 }) {
   const warnings = new Map(); // userId -> [{ reason, by, at }]
+  const notes = new Map(); // userId -> [{ text, by, at }]
+
+  // ---- persistent AI memory (data/agent_memory.json) ----
+  const MEMORY_FILE = path.join(dataDir || path.join(__dirname, 'data'), 'agent_memory.json');
+  let memory = {};
+  try {
+    if (fs.existsSync(MEMORY_FILE)) memory = JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8')) || {};
+  } catch {
+    memory = {};
+  }
+  const saveMemory = () => {
+    try {
+      fs.mkdirSync(path.dirname(MEMORY_FILE), { recursive: true });
+      fs.writeFileSync(MEMORY_FILE, JSON.stringify(memory, null, 2));
+    } catch {}
+  };
+
+  const clamp = (n, min, max, fallback) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return fallback;
+    return Math.max(min, Math.min(max, v));
+  };
+  const normalize = (s) => {
+    try {
+      return String(s || '').normalize('NFKC').toLowerCase().trim();
+    } catch {
+      return String(s || '').toLowerCase().trim();
+    }
+  };
+  const errMsg = (err) => (err && err.message ? err.message : String(err));
+  const getClient = (ctx) => (ctx && (ctx.client || (ctx.guild && ctx.guild.client))) || null;
+
+  const COLOR_NAMES = {
+    red: 0xef4444, green: 0x22c55e, blue: 0x1677ff, purple: 0x8b5cf6, gold: 0xfacc15,
+    yellow: 0xfacc15, orange: 0xf97316, pink: 0xec4899, black: 0x111111, white: 0xffffff,
+    cyan: 0x00d4ff, blurple: 0x5865f2, gray: 0x9ca3af, grey: 0x9ca3af,
+  };
+  function resolveColor(input, fallback = 0x1677ff) {
+    if (input === undefined || input === null || input === '') return fallback;
+    if (typeof input === 'number' && Number.isFinite(input)) return input;
+    const raw = String(input).trim().toLowerCase().replace(/^#/, '').replace(/^0x/, '');
+    if (COLOR_NAMES[raw] !== undefined) return COLOR_NAMES[raw];
+    const m = raw.match(/^[0-9a-f]{6}$/);
+    if (m) return parseInt(raw, 16);
+    return fallback;
+  }
+
+  // Resolve a human permission name ("manage messages", "MANAGE_MESSAGES", "ManageMessages") to a discord.js key
+  function resolvePermKey(name) {
+    const clean = String(name || '').replace(/[\s_-]/g, '').toLowerCase();
+    if (!clean) return null;
+    return Object.keys(PermissionFlagsBits).find((k) => k.toLowerCase() === clean) || null;
+  }
+  function permNameList(list) {
+    const arr = Array.isArray(list) ? list : String(list || '').split(/[,\s]+/).filter(Boolean);
+    return arr.map(resolvePermKey).filter(Boolean);
+  }
+  function resolvePermOverwrites(allowList, denyList) {
+    const out = {};
+    const allow = Array.isArray(allowList) ? allowList : String(allowList || '').split(/[,\s]+/).filter(Boolean);
+    const deny = Array.isArray(denyList) ? denyList : String(denyList || '').split(/[,\s]+/).filter(Boolean);
+    for (const name of allow) {
+      const k = resolvePermKey(name);
+      if (k) out[k] = true;
+    }
+    for (const name of deny) {
+      const k = resolvePermKey(name);
+      if (k) out[k] = false;
+    }
+    return out;
+  }
 
   const findMember = async (guild, userIdOrQuery) => {
     const raw = String(userIdOrQuery || '').replace(/[<@!>]/g, '').trim();
@@ -29,8 +109,16 @@ function createAgentTools({
       return guild.members.fetch(raw).catch(() => null);
     }
     const members = await guild.members.fetch({ query: raw, limit: 5 }).catch(() => null);
-    if (!members || !members.size) return null;
-    return members.first();
+    if (members && members.size) return members.first();
+    const q = normalize(raw);
+    return (
+      guild.members.cache.find(
+        (m) =>
+          normalize(m.user?.username).includes(q) ||
+          normalize(m.user?.globalName).includes(q) ||
+          normalize(m.displayName).includes(q)
+      ) || null
+    );
   };
 
   const findChannel = async (guild, idOrName) => {
@@ -38,10 +126,13 @@ function createAgentTools({
     if (!raw || !guild) return null;
     const all = await guild.channels.fetch().catch(() => null);
     if (!all) return null;
+    if (all.has(raw)) return all.get(raw);
+    const q = normalize(raw);
+    const list = [...all.values()].filter((c) => c && c.name);
     return (
-      all.get(raw) ||
-      all.find((c) => c && c.name && c.name.toLowerCase() === raw) ||
-      all.find((c) => c && c.name && c.name.toLowerCase().includes(raw)) ||
+      list.find((c) => normalize(c.name) === q) ||
+      list.find((c) => normalize(c.name).includes(q)) ||
+      list.find((c) => normalize(c.name).replace(/[^a-z0-9]/g, '').includes(q.replace(/[^a-z0-9]/g, '') || '\u0000')) ||
       null
     );
   };
@@ -51,457 +142,119 @@ function createAgentTools({
     if (!raw || !guild) return null;
     const all = await guild.roles.fetch().catch(() => null);
     if (!all) return null;
+    if (all.has(raw)) return all.get(raw);
+    const q = normalize(raw);
+    const list = [...all.values()].filter((r) => r && r.name);
     return (
-      all.get(raw) ||
-      all.find((r) => r && r.name.toLowerCase() === raw) ||
-      all.find((r) => r && r.name.toLowerCase().includes(raw)) ||
+      list.find((r) => normalize(r.name) === q) ||
+      list.find((r) => normalize(r.name).includes(q)) ||
+      list.find((r) => normalize(r.name).replace(/[^a-z0-9]/g, '').includes(q.replace(/[^a-z0-9]/g, '') || '\u0000')) ||
       null
     );
   };
 
-  const TOOLS = {
-    // --- SERVER & INFO ---
-    server_info: {
-      desc: 'Get Discord server name, member count, roles, and channel count.',
-      args: {},
-      async run(ctx) {
-        const g = ctx.guild;
-        if (!g) return { ok: false, error: 'No guild context.' };
-        const channels = await g.channels.fetch();
-        const roles = await g.roles.fetch();
-        return {
-          ok: true,
-          name: g.name,
-          id: g.id,
-          memberCount: g.memberCount,
-          channelCount: channels.size,
-          roleCount: roles.size,
-        };
-      },
-    },
-    member_info: {
-      desc: 'Get details & roles of a Discord member.',
-      args: { user: 'Discord user ID, mention, or username' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        return {
-          ok: true,
-          id: m.id,
-          tag: m.user.tag || m.user.username,
-          joinedAt: m.joinedAt ? m.joinedAt.toISOString() : null,
-          roles: m.roles.cache.filter((r) => r.name !== '@everyone').map((r) => r.name),
-          warnings: (warnings.get(m.id) || []).length,
-        };
-      },
-    },
-    list_roles: {
-      desc: 'List all roles in the Discord server.',
-      args: {},
-      async run(ctx) {
-        const roles = await ctx.guild.roles.fetch();
-        return {
-          ok: true,
-          roles: [...roles.values()]
-            .filter((r) => r.name !== '@everyone')
-            .sort((a, b) => b.position - a.position)
-            .slice(0, 40)
-            .map((r) => ({ id: r.id, name: r.name, editable: r.editable })),
-        };
-      },
-    },
-    list_channels: {
-      desc: 'List text and voice channels in the Discord server.',
-      args: {},
-      async run(ctx) {
-        const chans = await ctx.guild.channels.fetch();
-        return {
-          ok: true,
-          channels: [...chans.values()]
-            .filter((c) => c && c.name)
-            .slice(0, 50)
-            .map((c) => ({ id: c.id, name: c.name, type: c.type })),
-        };
-      },
-    },
+  // Resolve a custom emoji by name/id/mention, or pass through unicode emoji.
+  async function resolveEmoji(guild, raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    if (/^<(a)?:([a-zA-Z0-9_]+):(\d+)>$/.test(s)) return s;
+    if (/^[a-zA-Z0-9_]+:\d+$/.test(s)) return s;
+    if (/^\d{17,20}$/.test(s)) {
+      const e = guild.emojis.cache.get(s) || (await guild.emojis.fetch(s).catch(() => null));
+      return e ? `<${e.animated ? 'a' : ''}:${e.name}:${e.id}>` : null;
+    }
+    const byName = guild.emojis.cache.find((e) => normalize(e.name) === normalize(s));
+    if (byName) return `<${byName.animated ? 'a' : ''}:${byName.name}:${byName.id}>`;
+    return s; // unicode emoji
+  }
 
-    // --- MODERATION & CHANNEL MANAGEMENT ---
-    timeout_user: {
-      desc: 'Timeout (mute) a Discord user for N minutes.',
-      args: { user: 'user id/name', minutes: 'number (default 10)', reason: 'optional reason' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        const mins = Math.max(1, Math.min(40320, Number(a.minutes) || 10));
-        await m.timeout(mins * 60 * 1000, a.reason || 'MineBots AI Agent action');
-        return { ok: true, user: m.user.tag || m.user.username, minutes: mins, reason: a.reason || '' };
-      },
-    },
-    untimeout_user: {
-      desc: 'Remove timeout from a Discord user.',
-      args: { user: 'user id/name' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        await m.timeout(null, 'MineBots AI Agent untimeout');
-        return { ok: true, user: m.user.tag || m.user.username };
-      },
-    },
-    kick_user: {
-      desc: 'Kick a member from the Discord server.',
-      args: { user: 'user id/name', reason: 'optional reason' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        await m.kick(a.reason || 'MineBots AI Agent kick');
-        return { ok: true, user: m.user.tag || m.user.username };
-      },
-    },
-    ban_user: {
-      desc: 'Ban a member from the Discord server.',
-      args: { user: 'user id/name', reason: 'optional reason' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        await m.ban({ reason: a.reason || 'MineBots AI Agent ban' });
-        return { ok: true, user: m.user.tag || m.user.username };
-      },
-    },
-    warn_user: {
-      desc: 'Issue and store a warning for a Discord member (and optionally DM them).',
-      args: { user: 'user id/name', reason: 'warning reason', dm: 'boolean optional' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        const arr = warnings.get(m.id) || [];
-        arr.push({ reason: a.reason || 'Rule violation', by: ctx.actorTag || 'MineBots AI', at: Date.now() });
-        warnings.set(m.id, arr);
-        if (a.dm !== false) {
-          await m.send(`⚠️ **Warning in ${ctx.guild.name}:** ${a.reason || 'Please follow server rules.'} (Total warnings: ${arr.length})`).catch(() => {});
-        }
-        return { ok: true, user: m.user.tag || m.user.username, totalWarnings: arr.length };
-      },
-    },
-    get_warnings: {
-      desc: 'Check stored warnings for a Discord user.',
-      args: { user: 'user id/name' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        return { ok: true, user: m.user.tag || m.user.username, warnings: warnings.get(m.id) || [] };
-      },
-    },
-    clear_messages: {
-      desc: 'Bulk delete recent messages in a channel (1-100).',
-      args: { channel: 'optional channel id/name', amount: 'number 1-100' },
-      async run(ctx, a) {
-        const ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
-        if (!ch || !ch.bulkDelete) return { ok: false, error: 'Text channel not found.' };
-        const n = Math.max(1, Math.min(100, Number(a.amount) || 5));
-        const deleted = await ch.bulkDelete(n, true);
-        return { ok: true, channel: ch.name, deleted: deleted.size };
-      },
-    },
-    lock_channel: {
-      desc: 'Lock a text channel so @everyone cannot send messages.',
-      args: { channel: 'optional channel id/name' },
-      async run(ctx, a) {
-        const ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
-        if (!ch || !ch.permissionOverwrites) return { ok: false, error: 'Channel not found.' };
-        await ch.permissionOverwrites.edit(ctx.guild.roles.everyone, { SendMessages: false });
-        return { ok: true, channel: ch.name, locked: true };
-      },
-    },
-    unlock_channel: {
-      desc: 'Unlock a text channel so @everyone can send messages.',
-      args: { channel: 'optional channel id/name' },
-      async run(ctx, a) {
-        const ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
-        if (!ch || !ch.permissionOverwrites) return { ok: false, error: 'Channel not found.' };
-        await ch.permissionOverwrites.edit(ctx.guild.roles.everyone, { SendMessages: null });
-        return { ok: true, channel: ch.name, locked: false };
-      },
-    },
-    set_slowmode: {
-      desc: 'Set slowmode seconds on a text channel (0 to disable).',
-      args: { channel: 'optional channel id/name', seconds: '0-21600' },
-      async run(ctx, a) {
-        const ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
-        if (!ch || !ch.setRateLimitPerUser) return { ok: false, error: 'Channel not found.' };
-        const sec = Math.max(0, Math.min(21600, Number(a.seconds) || 0));
-        await ch.setRateLimitPerUser(sec);
-        return { ok: true, channel: ch.name, slowmodeSeconds: sec };
-      },
-    },
-    create_channel: {
-      desc: 'Create a new Discord text channel.',
-      args: { name: 'channel name', topic: 'optional topic' },
-      async run(ctx, a) {
-        if (!a.name) return { ok: false, error: 'Channel name required.' };
-        const ch = await ctx.guild.channels.create({
-          name: String(a.name).toLowerCase().replace(/\s+/g, '-').slice(0, 90),
-          type: ChannelType.GuildText,
-          topic: a.topic || undefined,
-        });
-        return { ok: true, id: ch.id, name: ch.name };
-      },
-    },
-    rename_channel: {
-      desc: 'Rename an existing Discord channel.',
-      args: { channel: 'channel id/name', newName: 'new name' },
-      async run(ctx, a) {
-        const ch = await findChannel(ctx.guild, a.channel);
-        if (!ch) return { ok: false, error: 'Channel not found.' };
-        await ch.setName(String(a.newName || ch.name).slice(0, 90));
-        return { ok: true, id: ch.id, name: ch.name };
-      },
-    },
-    send_message: {
-      desc: 'Send a message to a specific Discord channel.',
-      args: { channel: 'channel id/name', message: 'text content' },
-      async run(ctx, a) {
-        const ch = await findChannel(ctx.guild, a.channel);
-        if (!ch || !ch.isTextBased()) return { ok: false, error: 'Text channel not found.' };
-        if (!a.message) return { ok: false, error: 'Message text required.' };
-        await ch.send(String(a.message).slice(0, 1900));
-        return { ok: true, channel: ch.name };
-      },
-    },
-    announce: {
-      desc: 'Post a styled MineBots announcement embed to a channel.',
-      args: { channel: 'channel id/name', title: 'embed title', message: 'embed body' },
-      async run(ctx, a) {
-        const ch = await findChannel(ctx.guild, a.channel);
-        if (!ch || !ch.isTextBased()) return { ok: false, error: 'Text channel not found.' };
-        await ch.send({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(0x1677ff)
-              .setTitle(String(a.title || 'MineBots Announcement').slice(0, 200))
-              .setDescription(String(a.message || '').slice(0, 3900))
-              .setFooter({ text: 'MineBots • Make Aternos 24/7' })
-              .setTimestamp(),
-          ],
-        });
-        return { ok: true, channel: ch.name };
-      },
-    },
-    dm_user: {
-      desc: 'Send a direct message (DM) to a Discord user.',
-      args: { user: 'user id/name', message: 'message text' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        if (!a.message) return { ok: false, error: 'Message required.' };
-        try {
-          await m.send(String(a.message).slice(0, 1900));
-          return { ok: true, user: m.user.tag || m.user.username, delivered: true };
-        } catch {
-          return { ok: false, error: 'User has DMs closed.' };
-        }
-      },
-    },
-    add_role: {
-      desc: 'Give a role to a Discord member.',
-      args: { user: 'user id/name', role: 'role id/name' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        const r = await findRole(ctx.guild, a.role);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        if (!r) return { ok: false, error: 'Role not found.' };
-        await m.roles.add(r, 'MineBots AI Agent');
-        return { ok: true, user: m.user.tag || m.user.username, role: r.name };
-      },
-    },
-    remove_role: {
-      desc: 'Remove a role from a Discord member.',
-      args: { user: 'user id/name', role: 'role id/name' },
-      async run(ctx, a) {
-        const m = await findMember(ctx.guild, a.user);
-        const r = await findRole(ctx.guild, a.role);
-        if (!m) return { ok: false, error: 'Member not found.' };
-        if (!r) return { ok: false, error: 'Role not found.' };
-        await m.roles.remove(r, 'MineBots AI Agent');
-        return { ok: true, user: m.user.tag || m.user.username, role: r.name };
-      },
-    },
-    sync_member_roles: {
-      desc: 'Give the Member role to all existing human members in the server.',
-      args: {},
-      async run(ctx) {
-        return syncAllMembersRole(ctx.guild);
-      },
-    },
-    test_welcome: {
-      desc: 'Trigger a welcome channel ping, GIF, and DM preview for the actor.',
-      args: {},
-      async run(ctx) {
-        if (!ctx.member) return { ok: false, error: 'No member context.' };
-        return sendWelcomeFlow(ctx.member, { sendDm: true, sendChannel: true });
-      },
-    },
-    upload_emojis: {
-      desc: 'Upload all bundled MineBots custom emojis to the server.',
-      args: {},
-      async run(ctx) {
-        if (!fs.existsSync(emojisDir)) return { ok: false, error: 'emojis folder missing.' };
-        const files = fs.readdirSync(emojisDir).filter((f) => /\.(png|gif)$/i.test(f));
-        const existing = await ctx.guild.emojis.fetch();
-        const names = new Set(existing.map((e) => (e.name || '').toLowerCase()));
-        let added = 0;
-        let skipped = 0;
-        for (const f of files) {
-          const name = path.parse(f).name;
-          if (names.has(name.toLowerCase())) { skipped += 1; continue; }
-          try {
-            await ctx.guild.emojis.create({ attachment: path.join(emojisDir, f), name });
-            added += 1;
-            await new Promise((r) => setTimeout(r, 650));
-          } catch {}
-        }
-        return { ok: true, total: files.length, added, skipped };
-      },
-    },
-    mod_alert: {
-      desc: 'Send a proof/moderation alert embed to the mod alert channel.',
-      args: { title: 'alert title', report: 'detailed evidence/report', severity: 'low|medium|high' },
-      async run(ctx, a) {
-        const ch = await getModLogChannel(ctx.guild);
-        if (!ch) return { ok: false, error: 'No mod alert channel found.' };
-        const color = a.severity === 'high' ? 0xef4444 : a.severity === 'medium' ? 0xf59e0b : 0x1677ff;
-        await ch.send({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(color)
-              .setTitle(`🚨 ${String(a.title || 'Mod Alert').slice(0, 180)}`)
-              .setDescription(String(a.report || '').slice(0, 3900))
-              .setFooter({ text: 'MineBots AI Report • Proof Log' })
-              .setTimestamp(),
-          ],
-        });
-        return { ok: true, channel: ch.name };
-      },
-    },
+  // ---------------- tool registry ----------------
+  const TOOLS = {};
+  function add(name, category, desc, args, run, flags = {}) {
+    TOOLS[name] = {
+      category,
+      desc,
+      args: args || {},
+      run,
+      ownerOnly: Boolean(flags.ownerOnly),
+      adminOnly: Boolean(flags.adminOnly),
+    };
+  }
 
-    // --- MINEBOTS WEB / SAAS BACKEND TOOLS ---
-    mb_health: {
-      desc: 'Check MineBots Render backend health.',
-      args: {},
-      async run() { return apiRequest('/health'); },
-    },
-    mb_list_bots: {
-      desc: 'List all Minecraft bots on MineBots backend.',
-      args: {},
-      async run() { return apiRequest('/api/bots'); },
-    },
-    mb_start_bot: {
-      desc: 'Start a Minecraft bot by ID.',
-      args: { botId: 'bot ID' },
-      async run(_ctx, a) { return apiRequest(`/api/bots/${encodeURIComponent(a.botId)}/start`, { method: 'POST' }); },
-    },
-    mb_stop_bot: {
-      desc: 'Stop a Minecraft bot by ID.',
-      args: { botId: 'bot ID' },
-      async run(_ctx, a) { return apiRequest(`/api/bots/${encodeURIComponent(a.botId)}/stop`, { method: 'POST' }); },
-    },
-    mb_list_users: {
-      desc: 'List registered MineBots web users & their plans.',
-      args: {},
-      async run() { return apiRequest('/api/admin/users'); },
-    },
-    mb_list_payments: {
-      desc: 'List UPI payments (pending/approved/rejected).',
-      args: {},
-      async run() { return apiRequest('/api/admin/payments'); },
-    },
-    mb_approve_payment: {
-      desc: 'Approve a pending UPI payment by ID.',
-      args: { paymentId: 'payment ID' },
-      async run(_ctx, a) { return apiRequest(`/api/admin/payments/${encodeURIComponent(a.paymentId)}/approve`, { method: 'POST' }); },
-    },
-    mb_reject_payment: {
-      desc: 'Reject a pending UPI payment by ID.',
-      args: { paymentId: 'payment ID', note: 'optional note' },
-      async run(_ctx, a) {
-        return apiRequest(`/api/admin/payments/${encodeURIComponent(a.paymentId)}/reject`, {
-          method: 'POST',
-          body: JSON.stringify({ note: a.note || 'Rejected by admin AI' }),
-        });
-      },
-    },
-    mb_list_keys: {
-      desc: 'List all MineBots license keys.',
-      args: {},
-      async run() { return apiRequest('/api/admin/keys'); },
-    },
-    mb_create_key: {
-      desc: 'Generate a new MineBots license key.',
-      args: { planId: 'starter|pro|ultimate|custom|permanent', maxBots: 'number', durationDays: 'number', permanent: 'boolean' },
-      async run(_ctx, a) {
-        return apiRequest('/api/admin/keys', {
-          method: 'POST',
-          body: JSON.stringify({
-            planId: a.planId || 'pro',
-            maxBots: Number(a.maxBots) || 3,
-            durationDays: Number(a.durationDays) || 28,
-            permanent: Boolean(a.permanent),
-          }),
-        });
-      },
-    },
-    mb_list_coupons: {
-      desc: 'List all MineBots discount coupons.',
-      args: {},
-      async run() { return apiRequest('/api/admin/coupons'); },
-    },
-    mb_create_coupon: {
-      desc: 'Create a MineBots discount coupon.',
-      args: { code: 'COUPON code', discountPercent: '5-90', maxUses: 'number (0 unlimited)' },
-      async run(_ctx, a) {
-        return apiRequest('/api/admin/coupons', {
-          method: 'POST',
-          body: JSON.stringify({
-            code: String(a.code || '').toUpperCase(),
-            discountPercent: Number(a.discountPercent) || 10,
-            maxUses: Number(a.maxUses) || 0,
-          }),
-        });
-      },
-    },
-    mb_grant_plan: {
-      desc: 'Grant or update a user plan on MineBots web.',
-      args: { userId: 'user ID', planId: 'starter|pro|ultimate|permanent|custom', maxBots: 'number', durationDays: 'number', permanent: 'boolean' },
-      async run(_ctx, a) {
-        return apiRequest(`/api/admin/users/${encodeURIComponent(a.userId)}/plan`, {
-          method: 'POST',
-          body: JSON.stringify({
-            planId: a.planId || 'pro',
-            maxBots: Number(a.maxBots) || 3,
-            durationDays: Number(a.durationDays) || 28,
-            permanent: Boolean(a.permanent),
-          }),
-        });
-      },
-    },
+  const h = {
+    fs, path, crypto, EmbedBuilder, PermissionFlagsBits, ChannelType,
+    GuildScheduledEventPrivacyLevel, GuildScheduledEventEntityType,
+    apiRequest, findMemberRole, findWelcomeChannel, syncAllMembersRole, sendWelcomeFlow,
+    getModLogChannel, getExtras, emojisDir, dataDir,
+    warnings, notes, memory, saveMemory,
+    clamp, normalize, errMsg, getClient, resolveColor, resolvePermKey, permNameList, resolvePermOverwrites,
+    findMember, findChannel, findRole, resolveEmoji,
+    color: (c, f) => resolveColor(c, f),
   };
 
-  function getToolCatalogText() {
-    return Object.entries(TOOLS)
-      .map(([name, t]) => `- ${name}(${Object.keys(t.args || {}).join(', ')}): ${t.desc}`)
-      .join('\n');
+  require('./agent_tools_server.js').register(add, h);
+  require('./agent_tools_moderation.js').register(add, h);
+  require('./agent_tools_community.js').register(add, h);
+  require('./agent_tools_saas.js').register(add, h);
+
+  function allowedFor(tool, ctx) {
+    if (tool.ownerOnly && !(ctx && ctx.isOwner)) return false;
+    if (tool.adminOnly && !(ctx && (ctx.isAdmin || ctx.isOwner))) return false;
+    return true;
+  }
+
+  function getToolCatalogText(ctx) {
+    const groups = new Map();
+    for (const [name, t] of Object.entries(TOOLS)) {
+      if (ctx && !allowedFor(t, ctx)) continue;
+      if (!groups.has(t.category)) groups.set(t.category, []);
+      groups.get(t.category).push(`- ${name}(${Object.keys(t.args || {}).join(', ')}): ${t.desc}`);
+    }
+    return [...groups.entries()].map(([cat, lines]) => `## ${cat}\n${lines.join('\n')}`).join('\n');
+  }
+
+  function getCategories(ctx) {
+    const out = {};
+    for (const [name, t] of Object.entries(TOOLS)) {
+      if (ctx && !allowedFor(t, ctx)) continue;
+      if (!out[t.category]) out[t.category] = [];
+      out[t.category].push({ name, desc: t.desc, args: Object.keys(t.args || {}), ownerOnly: t.ownerOnly, adminOnly: t.adminOnly });
+    }
+    return out;
+  }
+
+  function getToolInfo(name) {
+    const t = TOOLS[name];
+    if (!t) return null;
+    return { name, category: t.category, desc: t.desc, args: Object.keys(t.args || {}), ownerOnly: t.ownerOnly, adminOnly: t.adminOnly };
   }
 
   async function executeTool(name, args, ctx) {
     const tool = TOOLS[name];
-    if (!tool) return { ok: false, error: `Unknown tool: ${name}` };
+    if (!tool) {
+      const sample = Object.keys(TOOLS).slice(0, 8).join(', ');
+      return { ok: false, error: `Unknown tool "${name}". Use exact names from the catalog (e.g. ${sample}).` };
+    }
+    if (!allowedFor(tool, ctx || {})) {
+      return { ok: false, error: `Permission denied: tool "${name}" requires ${tool.ownerOnly ? 'bot owner' : 'admin'} access.` };
+    }
     try {
-      return await tool.run(ctx, args || {});
+      const result = await tool.run(ctx || {}, args || {});
+      return result === undefined ? { ok: true } : result;
     } catch (err) {
-      return { ok: false, error: err.message || 'Tool execution failed.' };
+      return { ok: false, error: errMsg(err) || 'Tool execution failed.' };
     }
   }
 
-  return { TOOLS, getToolCatalogText, executeTool, count: Object.keys(TOOLS).length };
+  return {
+    TOOLS,
+    getToolCatalogText,
+    getCategories,
+    getToolInfo,
+    executeTool,
+    count: Object.keys(TOOLS).length,
+    allowedFor,
+  };
 }
 
 module.exports = { createAgentTools };

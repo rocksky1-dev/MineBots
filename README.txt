@@ -14,6 +14,10 @@ plus NVIDIA-powered AI chat, moderation, tickets, giveaways and an owner agent.
    Tickets: panel in #open-ticket -> Open Support Ticket button -> private staff channel
    Giveaways: /giveaway start|end|reroll|list
 
+   AI Agent (/ai + /tools): owner/admin/staff get 132 real executable tools
+   (Discord server management, moderation, tickets, giveaways, status, MineBots SaaS
+   backend) with clean human-friendly replies and a "Tools Executed" summary.
+
 1. Discord Developer Portal Setup:
    - Open your bot application -> Bot -> Copy Token.
    - OAuth2 -> URL Generator -> check "bot" AND "applications.commands".
