@@ -616,6 +616,9 @@ function buildCommands() {
       ),
 
     new SlashCommandBuilder()
+      .setName('automod')
+      .setDescription('[Admin] Enable or disable auto-modération'),
+    new SlashCommandBuilder()
       .setName('ai')
       .setDescription('Ask MineBots AI anything — Agentic Server & Web Control (Powered by MineBots)')
       .addStringOption((o) =>
@@ -2282,6 +2285,27 @@ async function onInteractionCreate(interaction) {
         return interaction.editReply({ content: `Could not sync role: ${err.message}` });
       }
     }
+  // --- AUTO-MOD TOGGLE ---
+  if (commandName === 'automod') {
+    const status = interaction.options.getString('status');
+    if (status === 'on') {
+      return interaction.editReply({
+        content: '✅ Auto-modération enable karne ke liye environment variable `AUTO_MOD_ACT` set karni padegi `.` file mein `AUTO_MOD_ACT=true` set karke ya render se redeploy karo.',
+        ephemeral: true
+      });
+    }
+    if (status === 'off') {
+      return interaction.editReply({
+        content: '❌ Auto-modération disable karne ke liye `AUTO_MOD_ACT=false` set karo `.` file mein ya render se redeploy karo.',
+        ephemeral: true
+      });
+    }
+    return interaction.editReply({
+      content: 'Usage: `/automod on` ya `/automod off`',
+      ephemeral: true
+    });
+  }
+  // --- END AUTO-MOD TOGGLE ---
   } catch (err) {
     const msg = `⚠️ Error: ${err.message}`;
     if (interaction.deferred || interaction.replied) {
