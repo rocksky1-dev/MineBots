@@ -75,6 +75,7 @@ const music = createMusicPlayer({
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID || '1478234346229075978';
 const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '';
+const BOOST_CHANNEL_ID = process.env.BOOST_CHANNEL_ID || '';
 const MEMBER_ROLE_ID = process.env.MEMBER_ROLE_ID || roleSync.DEFAULT_MEMBER_ROLE_ID;
 const MEMBER_ROLE_NAME = process.env.MEMBER_ROLE_NAME || roleSync.DEFAULT_MEMBER_ROLE_NAME;
 const WELCOME_GIF_PATH = path.join(__dirname, 'welcome.gif');
@@ -1010,6 +1011,18 @@ async function onGuildMemberAdd(member) {
   }
   // 2. Send welcome channel ping + GIF & animated DM
   await sendWelcomeFlow(member, { sendDm: true, sendChannel: true });
+  // 3. Post boost celebration message if boost channel is configured
+  if (BOOST_CHANNEL_ID) {
+    const ch = await member.guild.channels.fetch(BOOST_CHANNEL_ID).catch(() => null);
+    if (ch && ch.isTextBased()) {
+      const boostEmoji = '<a:mb_boost:1587050989641269420>';
+      await ch.send({
+        content: `${boostEmoji} ${member.user} Just slid into the server! Welcome ${member.user.mention}!`,
+        allowedMentions: { parse: ['users'] }
+      }).catch(() => console.warn('[Boost Channel] Failed to send welcome message'));
+      console.log(`✦ Boost channel message sent to #${ch.name} for ${member.user.tag}`);
+    }
+  }
 }
 
 async function applyBotBioAndBanner() {
