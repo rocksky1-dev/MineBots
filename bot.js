@@ -408,6 +408,27 @@ const MODERATION_SKIP = new Set([
   'hi', 'hello', 'hey', 'hii', 'hlo', 'ok', 'okay', 'okey', 'thanks', 'thank', 'thx', 'ty',
   'yes', 'no', 'yeah', 'yep', 'nope', 'lol', 'lmao', 'hmm', 'gg', 'gm', 'gn',
   'good morning', 'good night', 'good evening', 'good afternoon',
+  // Hindi/Hinglish casual / non-abusive phrases
+  'kaise ho', 'kaise hain', 'theek ho', 'theek hain', 'accha', 'achha', 'achha',
+  'dekh', 'dekho', 'sun', 'suno', 'suniye', 'sunna', 'padha', 'padhna',
+  'chill', 'relax', 'bas', 'bas kar', 'thik hai', 'theek hai', 'achha lag raha',
+  'main theek hoon', 'main bilkul theek hoon', 'main theek hoon maine',
+  'tum kya kar rahe ho', 'tum kya bol rahe ho', 'kya baat hai', 'kya scene hai',
+  'achha nahi', 'accha nahi', 'galat', 'sahi', 'theek nahi', 'galat nahi',
+  'koi baat nahi', 'koi baat nahi', 'koi masla nahi', 'chalta hai', 'chalti hai',
+  'arre', 'dekh bhai', 'dekh behen', 'sorry', 'maaf karo', 'maaf karna',
+  'thank you', 'shukriya', 'dhanyavad', 'samay kaise guzar raha',
+  'aap kaise hain', 'aap theek toh hain', 'main hoon', 'main ek',
+  'arre wah', 'arre ye', 'arre bhai', 'arre behen', 'kaam chal raha',
+  'kaam chal raha hai', 'kiya kar rahe ho', 'kiya chal raha',
+  'main ja raha hoon', 'main ja rahi hoon', 'chalo', 'chali',
+  'phir milenge', 'phir milenge milenge', 'alvida', 'bye', 'goodbye',
+  'dekhte hain', 'dekhenge', 'sochunga', 'sochenge', 'dekhna',
+  'sun le', 'sun liya', 'samajh aaya', 'samajh aa gaya',
+  'samajh nahi aaya', 'samajh nahi aaya', 'samajh nahi aa',
+  'kya bolna chahte the', 'kahna chahenge', 'bolna chahunga',
+  'main bol raha hoon', 'main bol rahi hoon', 'main keh raha hoon',
+  'main keh rahi hoon', 'main kehunga', 'main kehungi',
 ]);
 const moderationCache = new Map();
 const moderationQueue = [];
@@ -2425,6 +2446,14 @@ async function onMessageCreate(message) {
     if (!explicit && !autoSupport) return;
     // Keyword-only triggers: ignore staff members and staff-only channels.
     if (keywordOnly && (isMod || isStaffChannel(message.channel))) return;
+    // Don't auto-reply to very short casual messages via keyword alone -
+    if (keywordOnly && !mentioned && !repliedToBot && !commandLike && !inOwnerChannel && !hasRef && !hasAttachments) {
+      const words = (message.content || '').trim().split(/\s+/).filter(w => w.length > 0);
+      if (words.length < 3 && !/\?/.test(message.content)) {
+        mem.busy = false;
+        return;
+      }
+    }
     if (autoSupport && (message.content || '').trim().length < 2 && !hasAttachments) return;
 
     const mem = getChannelMemory(message.channelId);
