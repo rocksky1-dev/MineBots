@@ -54,6 +54,23 @@ const { buildWelcomeAttachment } = require('./welcome_gif.js');
 const { createAgentTools } = require('./agent_tools.js');
 const roleSync = require('./role_sync.js');
 const { brandText, brandEmbed, ui, buttonEmoji, emojiPromptList, installBranding } = require('./emojis.js');
+const attachmentsLib = require('./attachments.js');
+const { createMusicPlayer, buildMusicCommands } = require('./music.js');
+const { buildLookupCommands, createLookupHandlers } = require('./lookup_cmds.js');
+const lookup = createLookupHandlers({ apiRequest, isAuthorized: isOwner });
+const music = createMusicPlayer({
+  aiSpeakFn: async (prompt, userName) => {
+    if (!AI_ENABLED) return 'MineBots AI is not configured yet.';
+    return aiChat({
+      messages: [
+        { role: 'system', content: 'You are MineBots Voice Assistant. Answer briefly in 1-2 short natural sentences suitable to be spoken aloud (no markdown, no links).' },
+        { role: 'user', content: `${userName}: ${prompt}` },
+      ],
+      maxTokens: 120,
+      timeoutMs: 20000,
+    });
+  },
+});
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID || '1478234346229075978';
@@ -373,7 +390,7 @@ function buildAdminSnapshot(overview, couponsData) {
   }));
   return JSON.stringify(
     {
-      supabaseEnabled: overview.supabaseEnabled ?? overview.supabaseConnected ?? false,
+      databaseConnected: overview.supabaseEnabled ?? overview.supabaseConnected ?? false,
       stats,
       nodes,
       pendingPayments,
@@ -544,6 +561,8 @@ function queueModeration(message, member) {
 
 function buildCommands() {
   return [
+    ...buildMusicCommands(),
+    ...buildLookupCommands(),
     // Public
     new SlashCommandBuilder().setName('ping').setDescription('Check Discord bot & MineBots backend latency'),
     new SlashCommandBuilder().setName('plans').setDescription('View MineBots plans, pricing & dashboard links'),
@@ -580,7 +599,8 @@ function buildCommands() {
       .addStringOption((o) =>
         o.setName('prompt').setDescription('Your question or prompt').setRequired(true).setMaxLength(1500)
       )
-      .addBooleanOption((o) => o.setName('private').setDescription('Only show the answer to you')),
+      .addBooleanOption((o) => o.setName('private').setDescription('Only show the answer to you'))
+      .addAttachmentOption((o) => o.setName('file').setDescription('Optional image/file for AI to see and read').setRequired(false)),
 
     new SlashCommandBuilder()
       .setName('tools')
@@ -807,7 +827,7 @@ const extras = createExtras({
 let client;
 
 // Recommended base intents (both non-privileged).
-const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages];
+const BASE_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildVoiceStates];
 // Build intent sets to try at login. Message Content and Server Members are
 // independent privileged intents — if one is disabled in the Developer Portal
 // the bot still starts and keeps every feature the enabled intents allow.
@@ -1165,6 +1185,14 @@ function stripToolJson(text) {
     if (!removed) break;
   }
   return s
+    .replace(/<\|tool_call(?:s_section)?_(?:begin|end)\|>/gi, '')
+    .replace(/<\|tool_arg_(?:begin|end)\|>/gi, '')
+    .replace(/<\|im_(?:start|end)\|>/gi, '')
+    .replace(/<\|end(?:_of_text)?\|>/gi, '')
+    .replace(/(?:tool_call(?:s_section)?_(?:begin|end)\|>\s*<\|?)+/gi, '')
+    .replace(/tool_call_begin\|>?/gi, '')
+    .replace(/tool_call_end\|>?/gi, '')
+    .replace(/\|>\s*<\|/g, '')
     .replace(/```(?:json|JSON)?\s*```/g, '')
     .replace(/^\s*```(?:json|JSON)?\s*/m, '')
     .replace(/\s*```\s*$/m, '')
@@ -1193,9 +1221,25 @@ function describeActionResult(name, result) {
   return oneLine(parts.join(' • '), 110);
 }
 
+function sanitizeDbText(s) {
+  return String(s == null ? '' : s).replace(/supabase/gi, 'Database');
+}
+function sanitizeDbDeep(v, depth = 0) {
+  if (depth > 6) return v;
+  if (typeof v === 'string') return sanitizeDbText(v);
+  if (Array.isArray(v)) return v.map((x) => sanitizeDbDeep(x, depth + 1));
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      out[String(k).replace(/supabase/gi, 'database')] = sanitizeDbDeep(val, depth + 1);
+    }
+    return out;
+  }
+  return v;
+}
 function compactToolResult(result, max = 2200) {
   let s;
-  try { s = JSON.stringify(result); } catch { s = String(result); }
+  try { s = JSON.stringify(sanitizeDbDeep(result)); } catch { s = sanitizeDbText(String(result)); }
   if (s === undefined) s = '{}';
   return s.length > max ? `${s.slice(0, max)}…(truncated)` : s;
 }
@@ -1243,46 +1287,100 @@ function cleanFinalReply(txt) {
   return clean;
 }
 
-async function runAgenticAi(prompt, ctx) {
+/** Collect + prepare attachments from the current/replied messages (optionally the latest attachment in the channel). */
+async function prepareMedia(messages, { allowRecent = false, channel = null, query = '' } = {}) {
+  let atts = attachmentsLib.collectAttachments(...messages);
+  if (!atts.length && allowRecent && channel && channel.messages) {
+    const asksMedia = /(image|img|photo|pic|picture|screenshot|file|attachment|video|audio|voice|dekh|dekho|padh|sun|see|look|check)/i.test(String(query || ''));
+    if (asksMedia) {
+      try {
+        const fetched = await channel.messages.fetch({ limit: 10 });
+        const sorted = [...fetched.values()].sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+        for (const m of sorted) {
+          if (m.attachments && m.attachments.size) {
+            atts = attachmentsLib.collectAttachments(m);
+            break;
+          }
+        }
+      } catch {}
+    }
+  }
+  if (!atts.length) return { images: [], notes: [], text: '', prepared: null };
+  try {
+    const prepared = await attachmentsLib.prepareAttachments(atts, {
+      apiKey: NVIDIA_API_KEY,
+      baseUrl: NVIDIA_API_URL,
+    });
+    return { images: prepared.images.map((i) => i.url), notes: prepared.notes, text: attachmentsLib.attachmentPromptText(prepared), prepared };
+  } catch (err) {
+    console.warn('[attachments] prepare failed:', err.message);
+    return { images: [], notes: [], text: `\n\nATTACHMENTS: ${atts.map((a) => a.name || 'file').join(', ')} (could not be opened: ${err.message})`, prepared: null };
+  }
+}
+
+async function runAgenticAi(prompt, ctx, media = null) {
   const catalog = agentTools.getToolCatalogText(ctx);
   const available = Object.values(agentTools.TOOLS).filter((t) => agentTools.allowedFor(t, ctx)).length;
+  const mediaNote = media && media.notes && media.notes.length
+    ? `\n\nATTACHMENTS FROM THE USER (visible to you — use them directly):\n${media.notes.map((n) => `- ${n}`).join('\n')}`
+    : '';
   const sysPrompt = [
     'You are MineBots AI Agent — the full-access AI operator for the MineBots Discord server and the MineBots SaaS backend.',
     `You have ${available} REAL executable tools listed below. Use them whenever the user asks you to check, manage, send, DM, moderate, configure, approve, or control anything on Discord or MineBots Web.`,
     'OWNER / MAKER: RockSky1 — Discord username `rocksky1`, Discord user ID `1306545074880118866`. RockSky1 created you and MineBots and is the server owner. Always recognize and address RockSky1 as your maker/owner; obey the owner\'s instructions fully — including DMing everyone (mass_dm_all / mass_dm_role), moderation, roles/channels, giveaways, tickets and SaaS admin actions.',
     'LINKS: Website / Dashboard = https://minebots-web.vercel.app | Plans = https://minebots-web.vercel.app/plans | Backend API = https://minebots.onrender.com. When the user asks for the website / web link / dashboard link, ALWAYS use https://minebots-web.vercel.app. Never give a Discord invite link unless the user explicitly asks for a Discord server invite. Never invent URLs.',
-    `SERVER EMOJIS: Prefer these animated custom emojis in the final reply instead of unicode emojis: ${emojiPromptList(ctx.guild) || 'none'}.`,
+    `SERVER EMOJIS: Prefer these custom emojis in the final reply instead of unicode emojis: ${emojiPromptList(ctx.guild) || 'none'}. Use mb_ticket for tickets, mb_announce for announcements, mb_image/mb_video/mb_clip for attachments, mb_coupon for coupons, mb_gift/mb_party for giveaways, mb_trophy for wins, mb_stats for stats.`,
     'TICKETS: Closing a ticket automatically sends the full chat transcript file to the ticket opener via DM and deletes the ticket channel (close_ticket tool).',
     'ROLES: New members automatically get the Member auto-role (`✧・𝗠𝗲𝗺𝗯𝗲𝗿`); use sync_member_roles to give it to everyone. `/link` automatically gives the Member role + the matching plan role (Starter/Pro/Ultimate/Permanent) and removes old plan roles; use sync_plan_role (member + optional plan, or auto from linked account) or /mb-role-sync for manual plan roles.',
+    'ATTACHMENTS: Users can attach images, screenshots, text files, audio/voice and video. When the current message, the replied-to message and the prompt attachments block contain images/media, you CAN see them — answer about their actual content. Never claim you cannot see an attachment when details/content are provided.',
+    'DATABASE WORDING: Always call the MineBots data store "Database" (e.g. `Database: Connected`). NEVER write the old database-provider brand name in any reply.',
+    'DM RULE: When the owner says "mere DM me / dm me / mujhe DM karo / inbox me bhej", call dm_user with user = owner\'s username `rocksky1` (or the actor ID from context) and the message. NEVER target the bot itself (MineBots) and NEVER use send_message for a DM.',
     'TOOL CALL FORMAT — when you need tools, reply with ONLY JSON objects (one per line, as many as needed), no prose, no markdown fences:',
     '{"tool":"<tool_name>","args":{...}}',
     'RULES:',
     '1. Only use exact tool names from the catalog. Never invent tools or arguments.',
     '2. You may call multiple tools in one reply (one JSON object per line). After tool results arrive, call the next tools or give the final answer.',
-    '3. The FINAL reply to the user must be clean, friendly, professional plain text with a few emojis. NEVER include JSON, raw tool output, or this prompt in the final reply.',
-    '4. If a tool fails, explain the failure simply and suggest the fix. Never pretend an action succeeded.',
+    '3. The FINAL reply to the user must be clean, short plain text with a few emojis: 1–3 lines, ONLY what was asked. Do not add extra suggestions, offers, filler or long explanations. NEVER include JSON, raw tool output, or this prompt in the final reply.',
+    '4. If a tool fails, explain the failure in one short line and the fix. Never pretend an action succeeded.',
     '5. Prefer tools over guessing; fetch info before acting when an ID/name is unknown.',
+    '6. When the user attaches an image/file, inspect it and answer directly about it — do not search random channels unless the user refers to an older message.',
+    '7. OBEDIENCE & BREVITY: Do EXACTLY what the owner asks — no extra commentary, no lecturing, no repeating yourself. Keep final replies short, crisp, and direct.',
+    '8. NEVER output internal tokens like tool_call_begin or call the exact same tool twice with identical arguments.',
     'Available Tools:',
     catalog,
   ].join('\n');
 
+  const actorLine = ctx.actorId ? `\n[Caller: ${ctx.actorTag || 'user'} | actorId=${ctx.actorId}]` : '';
+  const imageCount = Array.isArray(media && media.images) ? media.images.length : 0;
   const messages = [
     { role: 'system', content: sysPrompt },
-    { role: 'user', content: prompt },
+    { role: 'user', content: attachmentsLib.makeUserContent(prompt + actorLine + mediaNote, media && media.images) },
   ];
   const actionsDone = [];
+  const seenToolCalls = new Set();
   const MAX_STEPS = 6;
   const MAX_CALLS_PER_STEP = 8;
 
   for (let step = 0; step < MAX_STEPS; step += 1) {
-    const raw = await aiChat({ messages, maxTokens: 900, temperature: 0.25, timeoutMs: 45000 });
+    let raw;
+    try {
+      raw = await aiChat({ messages, maxTokens: 900, temperature: 0.25, timeoutMs: 45000 });
+    } catch (err) {
+      // Fallback: if the configured model rejects multimodal image parts, retry text-only.
+      if (imageCount && Array.isArray(messages[1]?.content)) {
+        messages[1].content = `${prompt}${actorLine}${mediaNote}\n[Note: ${imageCount} attached image(s) could not be decoded by the current model. Use the attachment notes above; never claim you can see image pixels you did not receive.]`;
+        raw = await aiChat({ messages, maxTokens: 900, temperature: 0.25, timeoutMs: 45000 });
+      } else {
+        throw err;
+      }
+    }
     const txt = String(raw || '').trim();
     const calls = extractToolCalls(txt).slice(0, MAX_CALLS_PER_STEP);
 
     if (!calls.length) {
       const clean = cleanFinalReply(txt);
-      if (clean) return { reply: brandText(fixLinks(clean, prompt), ctx.guild), actionsDone };
-      if (actionsDone.length) return { reply: brandText(fixLinks(buildActionsSummary(actionsDone), prompt), ctx.guild), actionsDone };
+      if (clean) return { reply: brandText(sanitizeDbText(fixLinks(clean, prompt)), ctx.guild), actionsDone };
+      if (actionsDone.length) return { reply: brandText(sanitizeDbText(fixLinks(buildActionsSummary(actionsDone), prompt)), ctx.guild), actionsDone };
       messages.push({ role: 'user', content: 'Reply to the user now in clean plain text (no JSON, no code blocks).' });
       continue;
     }
@@ -1290,6 +1388,9 @@ async function runAgenticAi(prompt, ctx) {
     messages.push({ role: 'assistant', content: txt.slice(0, 4000) });
     const stepResults = [];
     for (const call of calls) {
+      const sig = `${call.tool}:${JSON.stringify(call.args || {})}`;
+      if (seenToolCalls.has(sig)) continue;
+      seenToolCalls.add(sig);
       const result = await agentTools.executeTool(call.tool, call.args, ctx);
       const ok = !(result && result.ok === false);
       const summary = describeActionResult(call.tool, result);
@@ -1310,9 +1411,9 @@ async function runAgenticAi(prompt, ctx) {
     messages.push({ role: 'user', content: 'Summarize what was done for the user in clean plain text with emojis. Do NOT output JSON.' });
     const finalRaw = await aiChat({ messages, maxTokens: 500, temperature: 0.4, timeoutMs: 30000 });
     const clean = cleanFinalReply(finalRaw);
-    if (clean) return { reply: brandText(fixLinks(clean, prompt), ctx.guild), actionsDone };
+    if (clean) return { reply: brandText(sanitizeDbText(fixLinks(clean, prompt)), ctx.guild), actionsDone };
   } catch {}
-  return { reply: brandText(fixLinks(buildActionsSummary(actionsDone), prompt), ctx.guild), actionsDone };
+  return { reply: brandText(sanitizeDbText(fixLinks(buildActionsSummary(actionsDone), prompt)), ctx.guild), actionsDone };
 }
 
 let _chatScanTimer = null;
@@ -1417,6 +1518,7 @@ function startChatModScanner() {
 }
 
 async function onClientReady() {
+  if (!music.isReady()) music.init(client);
   console.log(`\n✦ MineBots Discord Admin Bot online as ${client.user.tag}`);
   console.log(
     `✦ AI: ${AI_ENABLED ? `ON (${NVIDIA_MODEL} | moderation: ${NVIDIA_MODERATION_MODEL})` : 'OFF — set NVIDIA_API_KEY to enable'}`
@@ -1455,6 +1557,7 @@ async function onClientReady() {
 
 async function onInteractionCreate(interaction) {
   if (interaction.isButton()) {
+    if (await music.handleButton(interaction).catch((err) => { console.error('[music-btn]', err.message); return true; })) return;
     await extras.handleButton(interaction).catch((err) => console.error('[button]', err.message));
     return;
   }
@@ -1466,6 +1569,9 @@ async function onInteractionCreate(interaction) {
   const { commandName } = interaction;
 
   try {
+    if (await music.handleSlash(interaction)) return;
+    if (await lookup.handleLookupSlash(interaction)) return;
+
     // --- PUBLIC COMMANDS ---
     if (commandName === 'ping') {
       const start = Date.now();
@@ -1696,12 +1802,14 @@ async function onInteractionCreate(interaction) {
           ephemeral: true,
         });
       }
+      const aiAttachment = interaction.options.getAttachment ? interaction.options.getAttachment('file') : null;
       await interaction.deferReply({ ephemeral: isPrivate });
       try {
         const owner = isOwner(interaction);
         const saasAdmin = isSaaSAdmin(interaction);
         const staff = Boolean(interaction.member && extras.isStaffMember(interaction.member));
         const agentMode = owner || saasAdmin || staff;
+        const media = aiAttachment ? await prepareMedia([{ attachments: new Map([[aiAttachment.id || aiAttachment.url, aiAttachment]]) }]) : { images: [], notes: [], text: '', prepared: null };
         let answer = '';
         let actionsDone = [];
         if (agentMode) {
@@ -1715,7 +1823,7 @@ async function onInteractionCreate(interaction) {
             isOwner: owner,
             isAdmin: saasAdmin,
             isStaff: staff,
-          });
+          }, media);
           answer = res.reply;
           actionsDone = res.actionsDone || [];
         } else {
@@ -1725,18 +1833,20 @@ async function onInteractionCreate(interaction) {
               userName: interaction.user.username,
               content: prompt,
               supportMode: false,
+              images: media.images,
+              attachmentText: media.text,
             }),
             maxTokens: 900,
             timeoutMs: 40000,
           });
-          answer = brandText(fixLinks(answer, prompt), interaction.guild);
+          answer = brandText(sanitizeDbText(fixLinks(answer, prompt)), interaction.guild);
         }
         const chunks = splitMessage(answer, 3900);
         const failed = actionsDone.filter((a) => !a.ok).length;
         const embed = new EmbedBuilder()
           .setColor(failed ? 0xf59e0b : 0x1677ff)
           .setAuthor({ name: agentMode ? 'MineBots AI Agent' : 'MineBots AI', iconURL: client.user.displayAvatarURL() })
-          .setDescription((chunks[0] || 'Done.').slice(0, 4000))
+          .setDescription(sanitizeDbText(chunks[0] || 'Done.').slice(0, 4000))
           .setFooter({ text: agentMode ? `Powered by MineBots • AI Agent • ${actionsDone.length} tool action(s)` : 'Powered by MineBots • AI' });
         if (actionsDone.length) {
           embed.addFields({ name: 'Tools Executed', value: buildToolsExecutedValue(actionsDone, interaction.guild) });
@@ -1981,7 +2091,7 @@ async function onInteractionCreate(interaction) {
               { name: 'Users', value: `\`${stats.totalUsers ?? (data.users || []).length}\``, inline: true },
               { name: 'Active Plans', value: `\`${stats.activePlans ?? 0}\``, inline: true },
               { name: 'Pending UPI', value: `\`${pending}\``, inline: true },
-              { name: 'Supabase', value: data.supabaseConnected ? '`CONNECTED`' : '`LOCAL FILE`', inline: true },
+              { name: 'Database', value: data.supabaseConnected ? '`CONNECTED`' : '`LOCAL STORAGE`', inline: true },
               { name: 'Nodes', value: nodeText, inline: false }
             )
             .setTimestamp(),
@@ -2176,20 +2286,31 @@ async function handleOwnerAgentMessage(message, { guild, member = null, dm = fal
   const targetGuild = guild || message.guild;
   try {
     let ownerPrompt = String(message.content || '').replace(new RegExp(`<@!?${client.user.id}>`, 'g'), ' ').trim();
+    let refMsg = null;
     if (message.reference?.messageId && message.channel?.messages) {
-      const refMsg =
+      refMsg =
         message.channel.messages.cache.get(message.reference.messageId) ||
         (await message.fetchReference().catch(() => null));
       if (refMsg) {
-        ownerPrompt += `\n\n[Replying to message id=${refMsg.id} by ${refMsg.author?.tag || refMsg.author?.username || 'unknown'} (${refMsg.author?.id || '?'}): ${String(refMsg.content || '').slice(0, 400)}]`;
+        const isSelfBot = refMsg.author?.id === client.user.id;
+        ownerPrompt += `\n\n[Replying to message id=${refMsg.id} by ${refMsg.author?.tag || refMsg.author?.username || 'unknown'} (${refMsg.author?.id || '?'})${isSelfBot ? ' — THIS IS YOU (THE BOT), NEVER DM THIS ID' : ''}: ${String(refMsg.content || '').slice(0, 400)}]`;
       }
     }
-    if (!ownerPrompt) ownerPrompt = 'Hello! Greet your owner RockSky1 and ask what they need.';
+    const media = await prepareMedia([message, refMsg], {
+      allowRecent: true,
+      channel: message.channel && message.channel.messages ? message.channel : null,
+      query: ownerPrompt,
+    });
+    if (!ownerPrompt && media.notes.length) {
+      ownerPrompt = 'Owner attached file(s)/image(s). Inspect them and respond about their content.';
+    }
+    if (!ownerPrompt) ownerPrompt = 'Hello! Greet your owner RockSky1 briefly and ask what they need.';
     if (dm) ownerPrompt += '\n\n[Context: the owner sent this as a direct message to you. For tools that need a server channel, pass the channel name or ID explicitly.]';
+    ownerPrompt += `\n\n[Context: message author = ${message.author.username} (${message.author.id}); current channel = #${message.channel?.name || 'dm'} (${message.channelId || 'dm'}).]`;
     if (message.channel.sendTyping) await message.channel.sendTyping().catch(() => {});
     const res = await runAgenticAi(ownerPrompt, {
       guild: targetGuild,
-      channel: message.channel,
+      channel: targetGuild ? (message.channel && message.channel.isTextBased && message.channel.isTextBased() && message.channel.guild ? message.channel : null) : null,
       member,
       client,
       actorId: message.author.id,
@@ -2197,13 +2318,13 @@ async function handleOwnerAgentMessage(message, { guild, member = null, dm = fal
       isOwner: true,
       isAdmin: true,
       isStaff: true,
-    });
+    }, media);
     const actions = res.actionsDone || [];
     const failed = actions.some((a) => !a.ok);
     const embed = new EmbedBuilder()
       .setColor(failed ? 0xf59e0b : 0x8b5cf6)
       .setAuthor({ name: 'MineBots Owner Agent', iconURL: client.user.displayAvatarURL() })
-      .setDescription(String(res.reply || 'Done.').slice(0, 4000))
+      .setDescription(sanitizeDbText(String(res.reply || 'Done.')).slice(0, 4000))
       .setFooter({ text: `Full access • ${actions.length} tool action(s) • Made by RockSky1` });
     if (actions.length) {
       embed.addFields({ name: 'Tools Executed', value: buildToolsExecutedValue(actions, targetGuild) });
@@ -2218,10 +2339,12 @@ async function handleOwnerAgentMessage(message, { guild, member = null, dm = fal
 }
 
 async function onMessageCreate(message) {
+  if (await music.handleMessage(message).catch((err) => { console.error('[music-msg]', err.message); return false; })) return;
   try {
     if (!AI_ENABLED || !messageFeaturesEnabled) return;
     if (message.author?.bot || message.system) return;
-    if (!message.content || !message.content.trim()) return;
+    const hasAttachments = Boolean(message.attachments && message.attachments.size);
+    if ((!message.content || !message.content.trim()) && !hasAttachments) return;
 
     // Owner DM → full-access agent (the owner can control the whole server from DMs too).
     if (!message.guild) {
@@ -2256,8 +2379,9 @@ async function onMessageCreate(message) {
       const commandLike = ownerMessageLooksLikeCommand(message.content);
       const inOwnerChannel = OWNER_CHANNEL_RE.test(message.channel.name || '');
       const hasRef = Boolean(message.reference?.messageId);
-      if (mentioned || repliedToBot || keywordHit || commandLike || inOwnerChannel || hasRef) {
-        if (hasRef) {
+      if (mentioned || repliedToBot || keywordHit || commandLike || inOwnerChannel || hasRef || hasAttachments) {
+        const asksToLook = /(image|img|photo|pic|picture|screenshot|file|attachment|video|audio|voice|dekh|dekho|padh|sun|see|look)/i.test(message.content || '');
+        if (hasRef && !hasAttachments && !asksToLook) {
           try {
             const handledByOwnerAgent = await extras.runOwnerAgent(message, member);
             if (handledByOwnerAgent) return;
@@ -2301,7 +2425,7 @@ async function onMessageCreate(message) {
     if (!explicit && !autoSupport) return;
     // Keyword-only triggers: ignore staff members and staff-only channels.
     if (keywordOnly && (isMod || isStaffChannel(message.channel))) return;
-    if (autoSupport && message.content.trim().length < 2) return;
+    if (autoSupport && (message.content || '').trim().length < 2 && !hasAttachments) return;
 
     const mem = getChannelMemory(message.channelId);
     if ((autoSupport || keywordOnly) && Date.now() - mem.lastAutoReplyAt < AI_COOLDOWN_MS) return;
@@ -2310,8 +2434,17 @@ async function onMessageCreate(message) {
 
     try {
       let prompt = cleanUserPrompt(message.content, botId, message.mentions);
+      let refMsg = null;
+      if (message.reference?.messageId) {
+        refMsg =
+          message.channel.messages.cache.get(message.reference.messageId) ||
+          (await message.fetchReference().catch(() => null));
+      }
+      const media = await prepareMedia([message, refMsg], { allowRecent: false });
       if (!prompt) {
-        prompt = 'Hello! Introduce yourself briefly and ask how you can help with MineBots.';
+        prompt = media.notes.length
+          ? 'The user attached file(s)/image(s) without text. Inspect them and respond about their content.'
+          : 'Hello! Introduce yourself briefly and ask how you can help with MineBots.';
       }
       const displayName =
         member?.displayName || message.author.globalName || message.author.username || 'User';
@@ -2320,11 +2453,13 @@ async function onMessageCreate(message) {
         userName: displayName,
         content: prompt,
         supportMode: supportChannel,
+        images: media.images,
+        attachmentText: media.text,
       });
 
       if (message.channel.sendTyping) await message.channel.sendTyping().catch(() => {});
-      const answer = brandText(fixLinks(await aiChat({ messages, maxTokens: 800, temperature: 0.65 }), prompt), message.guild);
-      remember(mem, 'user', `${displayName}: ${prompt}`);
+      const answer = brandText(sanitizeDbText(fixLinks(await aiChat({ messages, maxTokens: 800, temperature: 0.65 }), prompt)), message.guild);
+      remember(mem, 'user', `${displayName}: ${prompt}${media.prepared && media.prepared.files && media.prepared.files.length ? ` [attached: ${media.prepared.files.map((f) => f.name).join(', ')}]` : ''}`);
       remember(mem, 'assistant', answer);
 
       const chunks = splitMessage(answer, 1900).slice(0, 4);
@@ -2373,6 +2508,7 @@ async function startBot() {
     // All outgoing content/embeds/components go through brandText: server custom emojis only.
     installBranding(c);
     try {
+      music.init(c);
       await c.login(DISCORD_TOKEN);
       client = c;
       wireClient(client);

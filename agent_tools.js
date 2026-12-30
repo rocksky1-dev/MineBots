@@ -105,22 +105,49 @@ function createAgentTools({
     return out;
   }
 
-  const findMember = async (guild, userIdOrQuery) => {
+  const OWNER_ID = '1306545074880118866';
+  const findMember = async (guild, userIdOrQuery, ctx = null) => {
     const raw = String(userIdOrQuery || '').replace(/[<@!>]/g, '').trim();
-    if (!raw || !guild) return null;
+    if (!guild) return null;
+    if (!raw) {
+      const selfId = ctx && (ctx.actorId || (ctx.member && (ctx.member.id || ctx.member.user?.id)));
+      if (!selfId) return null;
+      return guild.members.cache.get(selfId) || (await guild.members.fetch(selfId).catch(() => null));
+    }
+    const alias = normalize(raw).replace(/^@/, '').replace(/[^a-z0-9]/g, '');
+    const SELF_ALIASES = new Set(['me', 'myself', 'self', 'mujhe', 'mere', 'mereko', 'mera', 'meri', 'main']);
+    const OWNER_ALIASES = new Set(['owner', 'maker', 'rocky', 'rocksky', 'rocksky1', 'creator', 'boss']);
+    if (SELF_ALIASES.has(alias)) {
+      const selfId = ctx && (ctx.actorId || (ctx.member && (ctx.member.id || ctx.member.user?.id)));
+      if (selfId) return guild.members.cache.get(selfId) || (await guild.members.fetch(selfId).catch(() => null));
+    }
+    if (OWNER_ALIASES.has(alias)) {
+      return guild.members.cache.get(OWNER_ID) || (await guild.members.fetch(OWNER_ID).catch(() => null));
+    }
     if (/^\d{17,20}$/.test(raw)) {
       return guild.members.fetch(raw).catch(() => null);
     }
-    const members = await guild.members.fetch({ query: raw, limit: 5 }).catch(() => null);
-    if (members && members.size) return members.first();
+    const members = await guild.members.fetch({ query: raw, limit: 10 }).catch(() => null);
+    if (members && members.size) {
+      const qn = normalize(raw);
+      const exact = [...members.values()].find((m) =>
+        [m.user?.username, m.user?.globalName, m.displayName].some((n) => normalize(n) === qn)
+      );
+      if (exact) return exact;
+      const notBot = [...members.values()].find((m) => !m.user?.bot);
+      return notBot || members.first();
+    }
     const q = normalize(raw);
+    const list = [...guild.members.cache.values()];
     return (
-      guild.members.cache.find(
+      list.find((m) => normalize(m.user?.username) === q || normalize(m.displayName) === q) ||
+      list.find(
         (m) =>
           normalize(m.user?.username).includes(q) ||
           normalize(m.user?.globalName).includes(q) ||
           normalize(m.displayName).includes(q)
-      ) || null
+      ) ||
+      null
     );
   };
 
@@ -131,11 +158,13 @@ function createAgentTools({
     if (!all) return null;
     if (all.has(raw)) return all.get(raw);
     const q = normalize(raw);
+    const qc = compactName(raw);
     const list = [...all.values()].filter((c) => c && c.name);
     return (
       list.find((c) => normalize(c.name) === q) ||
+      list.find((c) => compactName(c.name) === qc) ||
       list.find((c) => normalize(c.name).includes(q)) ||
-      list.find((c) => normalize(c.name).replace(/[^a-z0-9]/g, '').includes(q.replace(/[^a-z0-9]/g, '') || '\u0000')) ||
+      list.find((c) => compactName(c.name).includes(qc || '\u0000')) ||
       null
     );
   };

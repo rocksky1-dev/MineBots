@@ -296,7 +296,7 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
 
     return {
       backendOk: Boolean(overview && overview.ok !== false),
-      supabase: Boolean(overview?.supabaseEnabled),
+      database: Boolean(overview?.supabaseEnabled ?? overview?.supabaseConnected),
       nodesTotal: nodes.length,
       nodesOnline: onlineNodes,
       nodeOnline: nodesOnlineFlag,
@@ -604,30 +604,32 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       .setTimestamp(), guild);
     await sendLog(guild, logEmbed);
 
-    // AI first-response guidance (best effort, non-blocking failure).
+    // AI first-response guidance — fire-and-forget so ticket creation replies instantly.
     if (issueSafe) {
-      try {
-        if (channel.sendTyping) await channel.sendTyping().catch(() => {});
-        const answer = await aiChat({
-          messages: buildChatMessages({
-            history: [],
-            userName: user.username,
-            content: issueSafe,
-            supportMode: true,
-          }),
-          maxTokens: 600,
-          temperature: 0.5,
-        });
-        const clean = stripEveryone(brandText(answer, guild)).slice(0, 1900);
-        if (clean) {
-          await channel.send({
-            content: `${ui(guild, 'robot', '🤖')} **Quick AI Suggestion** ${guideNote}\n\n${clean}`,
-            allowedMentions: { parse: [] },
+      (async () => {
+        try {
+          if (channel.sendTyping) await channel.sendTyping().catch(() => {});
+          const answer = await aiChat({
+            messages: buildChatMessages({
+              history: [],
+              userName: user.username,
+              content: issueSafe,
+              supportMode: true,
+            }),
+            maxTokens: 600,
+            temperature: 0.5,
           });
+          const clean = stripEveryone(brandText(String(answer || '').replace(/supabase/gi, 'Database'), guild)).slice(0, 1900);
+          if (clean) {
+            await channel.send({
+              content: `${ui(guild, 'robot', '🤖')} **Quick AI Suggestion** ${guideNote}\n\n${clean}`,
+              allowedMentions: { parse: [] },
+            });
+          }
+        } catch (err) {
+          log('ticket AI suggestion skipped:', err.message);
         }
-      } catch (err) {
-        log('ticket AI suggestion skipped:', err.message);
-      }
+      })();
     }
 
     return { ok: true, channel };
@@ -1021,6 +1023,12 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
         message.channel.messages.cache.get(message.reference.messageId) ||
         (await message.fetchReference().catch(() => null));
     }
+    // Attachments / "look at this image" go to the full agent (it can see images, files, audio, video).
+    const hasMedia = Boolean(
+      (message.attachments && message.attachments.size) ||
+      (ref && ref.attachments && ref.attachments.size)
+    );
+    if (hasMedia) return false;
     let prompt = String(message.content || '');
     if (clientUser) prompt = prompt.replace(new RegExp(`<@!?${clientUser.id}>`, 'g'), ' ').trim();
     if (!prompt) return false;
@@ -1339,24 +1347,28 @@ function createExtras({ getClient, guildId, ownerIds = [], aiChat, getOverview, 
       if (!interaction.inGuild()) return true;
       const subject = interaction.fields.getTextInputValue('subject').trim();
       const issue = interaction.fields.getTextInputValue('issue').trim();
+      // Defer immediately: Discord invalidates the modal after 3s and channel creation can take longer.
+      await interaction.deferReply({ ephemeral: true });
       const description = `**Subject:** ${subject}\n\n${issue}`;
       const r = await createTicketChannel(interaction.guild, interaction.user, description);
       if (!r.ok && r.error === 'exists') {
-        await interaction.reply({
+        await interaction.editReply({
           content: `🎫 You already have an open ticket: <#${r.channel.id}>`,
-          ephemeral: true,
         });
         return true;
       }
-      await interaction.reply({
+      if (!r.ok) {
+        await interaction.editReply({ content: `⚠️ Could not open ticket: ${r.error || 'unknown error'}` });
+        return true;
+      }
+      await interaction.editReply({
         content: `✅ Your ticket has been created: <#${r.channel.id}>\nOur staff has been notified and will help you shortly 💜`,
-        ephemeral: true,
       });
     } catch (err) {
       console.error('[extras] modal error:', err);
-      const payload = { content: `⚠️ Could not open ticket: ${err.message}`, ephemeral: true };
-      if (interaction.deferred || interaction.replied) await interaction.followUp(payload).catch(() => {});
-      else await interaction.reply(payload).catch(() => {});
+      const payload = { content: `⚠️ Could not open ticket: ${err.message}` };
+      if (interaction.deferred || interaction.replied) await interaction.editReply(payload).catch(() => {});
+      else await interaction.reply({ ...payload, ephemeral: true }).catch(() => {});
     }
     return true;
   }

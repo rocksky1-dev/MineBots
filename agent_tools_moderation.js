@@ -253,6 +253,9 @@ function register(add, h) {
   add('send_message', C, 'Send a plain message to a Discord channel.',
     { channel: 'channel id/name (default current)', message: 'text content' },
     async (ctx, a) => {
+      if (a.channel && /^(dm|dms|direct|inbox|me|mujhe|mere)$/i.test(String(a.channel).trim())) {
+        return { ok: false, error: 'That is a DM target — use dm_user with the real username instead of send_message.' };
+      }
       const ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
       if (!ch || !ch.isTextBased?.()) return { ok: false, error: 'Text channel not found.' };
       if (!a.message) return { ok: false, error: 'Message text required.' };
@@ -276,11 +279,14 @@ function register(add, h) {
       return { ok: true, channel: ch.name, summary: `Announcement posted in #${ch.name}` };
     });
 
-  add('dm_user', C, 'Send a direct message (DM) to a Discord user.',
-    { user: 'user id/name/mention', message: 'message text' },
+  add('dm_user', C, 'Send a direct message (DM) to a Discord user. Use user="me" or "rocksky1" to DM the owner who asked.',
+    { user: 'user id/username/mention (use "me"/owner username for the caller)', message: 'message text' },
     async (ctx, a) => {
-      const m = await findMember(ctx.guild, a.user);
+      const m = await findMember(ctx.guild, a.user, ctx);
       if (!m) return { ok: false, error: 'Member not found.' };
+      if (ctx.client && ctx.client.user && m.id === ctx.client.user.id) {
+        return { ok: false, error: 'Refusing to DM the bot itself. Pass the real user (e.g. "me" or "rocksky1").' };
+      }
       if (!a.message) return { ok: false, error: 'Message required.' };
       try {
         await m.send(String(a.message).slice(0, 1900));
@@ -293,8 +299,11 @@ function register(add, h) {
   add('dm_user_embed', C, 'Send a formatted embed DM to a Discord user.',
     { user: 'user id/name/mention', title: 'embed title', message: 'embed body', color: 'optional hex/name' },
     async (ctx, a) => {
-      const m = await findMember(ctx.guild, a.user);
+      const m = await findMember(ctx.guild, a.user, ctx);
       if (!m) return { ok: false, error: 'Member not found.' };
+      if (ctx.client && ctx.client.user && m.id === ctx.client.user.id) {
+        return { ok: false, error: 'Refusing to DM the bot itself. Pass the real user (e.g. "me" or "rocksky1").' };
+      }
       const emb = new EmbedBuilder().setColor(resolveColor(a.color, 0x1677ff))
         .setTitle(String(a.title || 'MineBots').slice(0, 200))
         .setDescription(String(a.message || '').slice(0, 3900))

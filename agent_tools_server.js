@@ -270,7 +270,8 @@ function register(add, h) {
   add('find_messages', C, 'Search recent messages in a channel by keyword/author.',
     { query: 'text to search (optional if user given)', channel: 'optional channel id/name', user: 'optional author id/name', limit: 'number 1-25 (default 10)' },
     async (ctx, a) => {
-      const ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
+      let ch = a.channel ? await findChannel(ctx.guild, a.channel) : ctx.channel;
+      if ((!ch || !ch.messages) && ctx.channel && ctx.channel.messages) ch = ctx.channel;
       if (!ch || !ch.messages) return { ok: false, error: 'Text channel not found.' };
       const fetched = await ch.messages.fetch({ limit: 100 });
       const q = a.query ? normalize(a.query) : '';
@@ -283,7 +284,7 @@ function register(add, h) {
       const hits = [...fetched.values()]
         .filter((m) => (!q || normalize(m.content).includes(q)) && (!authorId || m.author.id === authorId))
         .slice(0, limit)
-        .map((m) => ({ id: m.id, author: m.author.tag || m.author.username, authorId: m.author.id, content: m.content.slice(0, 300), url: m.url, at: m.createdAt }));
+        .map((m) => ({ id: m.id, author: m.author.tag || m.author.username, authorId: m.author.id, content: m.content.slice(0, 300), attachments: m.attachments ? [...m.attachments.values()].map((x) => ({ name: x.name, type: x.contentType, url: x.url })) : [], url: m.url, at: m.createdAt }));
       return { ok: true, channel: ch.name, matches: hits.length, messages: hits, summary: `${hits.length} message(s) matched in #${ch.name}` };
     });
 
